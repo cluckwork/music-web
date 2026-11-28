@@ -22,7 +22,10 @@
   #stage { flex: 1; min-height: 120px; position: relative; }
   canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
   .key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin: 0 4px 0 10px; vertical-align: -1px; }
-  #msg { color: #9aa0ac; }
+  #msg, #fixhint { color: #9aa0ac; }
+  #fixtools { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; } #fixtools[hidden] { display: none; }
+  button:disabled { opacity: .45; }
+  #stage.fixing canvas { cursor: crosshair; }
   #transport { display: inline-flex; align-items: center; gap: 10px; }
   #transport[hidden] { display: none; }
   #play { min-width: 64px; } #seek { width: min(32vw, 360px); accent-color: #6aa8ff; } #time { font-variant-numeric: tabular-nums; color: #9aa0ac; }
@@ -42,6 +45,13 @@
     <button id="mode" hidden aria-pressed="false">Check against the real notes</button>
     <button id="vsize" hidden>Video: small</button>
     <button id="vside" hidden>Move video</button>
+    <button id="fix" hidden aria-pressed="false">Fix hands</button>
+    <span id="fixtools" hidden>
+      <button id="paintL" aria-pressed="false"><span class="key" style="background:#f2a65a;margin-left:0"></span>Left</button>
+      <button id="paintR" aria-pressed="true"><span class="key" style="background:#6aa8ff;margin-left:0"></span>Right</button>
+      <button id="undo" disabled>Undo</button>
+      <span id="fixhint">Click a note, or drag across several, to give them this hand. Scroll to move through the song.</span>
+    </span>
     <span id="legend"></span>
     <span id="msg"></span>
     <a id="midi" hidden>Download MIDI</a>
@@ -62,6 +72,7 @@ const C = { ok: '#3fd0c0', extra: '#ff5d5d', miss: '#8b90a0', right: '#6aa8ff', 
 const $ = id => document.getElementById(id);
 const canvas = $('c'), g = canvas.getContext('2d');
 let pedal = 0;
+let fixing = false, paint = 'right', sel = null, undo = [], clipName = null, canFix = false;
 let media = null, notes = [], missed = [], sustain = [], checking = false, stats = null;
 
 function whiteIndex(p) { let n = 0; for (let k = LO; k < p; k++) if (!isBlack(k)) n++; return n; }
@@ -120,6 +131,7 @@ function draw() {
 
   const down = new Map();
   const bar = (n, color, hollow) => {
+    n._box = null;
     if (Math.max(n.end, n.ring || 0) < t - 0.2 || n.start > t + LOOKAHEAD) return;
     const r = keyRect(n.pitch, W), y1 = y(n.end), y0 = y(n.start);
     const top = Math.max(0, y1), h = Math.max(3, Math.min(fallH, y0) - top);
@@ -130,6 +142,8 @@ function draw() {
     }
     g.globalAlpha = 0.45 + 0.55 * ((n.velocity || 80) / 127);
     g.fillStyle = color; g.beginPath(); g.roundRect(r.x + 1, top, r.w - 2, h, 3); g.fill(); g.globalAlpha = 1;
+    if (n.fixed && fixing) { g.strokeStyle = '#ffffff'; g.lineWidth = 1.5; g.beginPath(); g.roundRect(r.x + 1.5, top + 0.5, r.w - 3, h - 1, 3); g.stroke(); }
+    n._box = [r.x, top, r.w, h];
     if (n.start <= t && t < n.end) down.set(n.pitch, color);
   };
   if (checking) for (const n of missed) bar(n, C.miss, true);
@@ -142,6 +156,8 @@ function draw() {
     const r = keyRect(p, W); g.fillStyle = down.get(p) || '#17181c'; g.fillRect(r.x, fallH, r.w, kbH * 0.62);
   }
   g.fillStyle = '#ffffff'; g.fillRect(0, fallH - 1, W, 2);
+  if (sel) { g.strokeStyle = C[paint]; g.lineWidth = 1.5; g.setLineDash([5, 4]);
+    g.strokeRect(Math.min(sel.x0, sel.x1), Math.min(sel.y0, sel.y1), Math.abs(sel.x1 - sel.x0), Math.abs(sel.y1 - sel.y0)); g.setLineDash([]); }
   if (pedal > 0.02) {
     const gr = g.createLinearGradient(0, fallH - 22, 0, fallH);
     gr.addColorStop(0, 'rgba(255,214,140,0)'); gr.addColorStop(1, `rgba(255,214,140,${0.30 * pedal})`);
@@ -186,7 +202,52 @@ const mmss = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2
 const toggle = () => { if (media) media.paused ? media.play() : media.pause(); };
 $('play').onclick = toggle;
 $('seek').oninput = () => { if (media) media.currentTime = +$('seek').value; };
-$('c').onclick = toggle;
+$('c').onclick = () => { if (!fixing) toggle(); };
+$('stage').addEventListener('wheel', e => {          // scroll = move through the song
+  if (!media) return; e.preventDefault();
+  media.currentTime = Math.min(media.duration || 1e9, Math.max(0, media.currentTime - e.deltaY * 0.004));
+}, { passive: false });
+
+// ---- fixing hands: every correction is saved on this computer with the song, and stays a test for it
+function setPaint(h) { paint = h; $('paintL').setAttribute('aria-pressed', h === 'left'); $('paintR').setAttribute('aria-pressed', h === 'right'); }
+$('paintL').onclick = () => setPaint('left'); $('paintR').onclick = () => setPaint('right');
+$('fix').onclick = () => {
+  fixing = !fixing; $('fix').setAttribute('aria-pressed', fixing); $('fixtools').hidden = !fixing;
+  $('stage').classList.toggle('fixing', fixing); if (fixing && media) media.pause();
+};
+let sending = Promise.resolve();                    // corrections are sent one after another, in the order made
+function sendFixes(list) { sending = sending.then(() => sendNow(list)); return sending; }
+async function sendNow(list) {
+  try {
+    const r = await fetch(API + '/api/fix', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ clip: clipName, fixes: list }) });
+    if (!r.ok) throw new Error();
+    $('fixhint').textContent = `Saved. ${(await r.json()).fixes} notes corrected in this song.`;
+  } catch (e) { $('fixhint').textContent = "Couldn't save that: the engine did not answer. Is the worker running?"; }
+}
+function paintNotes(hit) {
+  const changed = hit.filter(n => n.hand !== paint);
+  if (!changed.length) return;
+  undo.push(changed.map(n => ({ n, hand: n.hand, fixed: !!n.fixed })));
+  for (const n of changed) { n.hand = paint; n.fixed = true; }
+  $('undo').disabled = false; legend();
+  sendFixes(changed.map(n => ({ pitch: n.pitch, start: n.start, hand: paint })));
+}
+$('undo').onclick = () => {
+  const last = undo.pop(); if (!last) return;
+  for (const u of last) { u.n.hand = u.hand; u.n.fixed = u.fixed; }
+  $('undo').disabled = !undo.length; legend();
+  sendFixes(last.map(u => ({ pitch: u.n.pitch, start: u.n.start, hand: u.fixed ? u.hand : null })));
+};
+const at = e => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+canvas.addEventListener('pointerdown', e => { if (!fixing) return; const [x, y] = at(e); sel = { x0: x, y0: y, x1: x, y1: y }; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => { if (sel) [sel.x1, sel.y1] = at(e); });
+canvas.addEventListener('pointercancel', () => { sel = null; });
+canvas.addEventListener('pointerup', e => {
+  if (!sel) return;
+  const x0 = Math.min(sel.x0, sel.x1) - 2, x1 = Math.max(sel.x0, sel.x1) + 2, y0 = Math.min(sel.y0, sel.y1) - 2, y1 = Math.max(sel.y0, sel.y1) + 2;
+  sel = null;
+  paintNotes(notes.filter(n => n._box && n._box[0] < x1 && n._box[0] + n._box[2] > x0 && n._box[1] < y1 && n._box[1] + n._box[3] > y0));
+});
 document.addEventListener('keydown', e => {
   if (!media || e.target.closest('input, button, select, a, video, audio')) return;
   if (e.code === 'Space') { e.preventDefault(); toggle(); }
@@ -220,7 +281,9 @@ async function main() {
     if (c.state !== 'done') { $('msg').textContent = 'Still being transcribed. Go back and wait for it to finish.'; return; }
     $('title').textContent = c.title; document.title = c.title + ' · Falling notes';
     if (c.midi) { $('midi').href = API + c.midi; $('midi').hidden = false; }
+    clipName = c.name; canFix = c.kind === 'mine';
     await load(API + c.media, API + c.notes, c.truth ? API + c.truth : null, c.video);
+    $('fix').hidden = !canFix;
   } catch (e) { $('msg').textContent = "Can't reach the engine on this computer. Is the worker running?"; }
 }
 main();
