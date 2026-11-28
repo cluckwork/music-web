@@ -46,3 +46,13 @@ a.clip:hover, a.clip:focus-visible { border-color: var(--right); }
 .remove:hover, .remove:focus-visible { color: var(--bad); border-color: var(--bad); }
 :focus-visible { outline: 2px solid var(--right); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+.link { margin-top: 16px; }
+.link label { display: block; font-size: 14px; color: var(--quiet); margin-bottom: 6px; }
+.linkrow { display: flex; gap: 8px; }
+.link input { flex: 1; min-width: 0; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; font: inherit; }
+.link input::placeholder { color: #6c7280; }
+.link input:focus-visible { border-color: var(--right); }
+.link button { background: var(--right); color: #0b1220; border: 0; border-radius: 10px; padding: 0 18px; font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.link button:disabled { opacity: .5; cursor: default; }
+.link .err { margin: 8px 0 0; font-size: 14px; }
