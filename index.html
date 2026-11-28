@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Falling notes</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<main class="page">
+  <header class="top">
+    <h1>Falling notes</h1>
+    <p class="engine" id="engine" role="status"><span class="dot"></span><span id="engineText">Looking for the engine on this computer…</span></p>
+  </header>
+
+  <section id="offline" class="panel" hidden>
+    <h2>The engine isn't running</h2>
+    <p>This page is only the front. The listening and transcribing happen on your own Mac, so nothing is uploaded anywhere.</p>
+    <p>Open the Terminal app on your Mac and run:</p>
+    <pre>music-worker</pre>
+    <p class="quiet">Leave that window open. This page connects by itself within a few seconds. Use Chrome; if it asks to let this site reach devices on your local network, allow it.</p>
+  </section>
+
+  <section id="online" hidden>
+    <label class="drop" id="drop" for="file">
+      <input type="file" id="file" accept="video/*,audio/*,.mkv,.flac" multiple>
+      <strong>Drop a piano video or recording here</strong>
+      <span>or choose a file. Any angle, sideways included. It stays on this Mac.</span>
+    </label>
+    <ul class="uploads" id="uploads" aria-live="polite"></ul>
+
+    <h2 id="mineHead" hidden>Yours</h2>
+    <ul class="clips" id="mine"></ul>
+    <h2 id="demoHead" hidden>Test clips</h2>
+    <ul class="clips" id="demo"></ul>
+  </section>
+</main>
+
+<script>
+const LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname);
+const API = LOCAL ? '' : 'http://localhost:8791';
+const $ = id => document.getElementById(id);
+let online = null, timer = null;
+
+function setOnline(ok) {
+  if (ok === online) return;
+  online = ok;
+  $('engine').dataset.state = ok ? 'on' : 'off';
+  $('engineText').textContent = ok ? 'Engine running on this Mac' : 'Engine not found on this computer';
+  $('offline').hidden = ok; $('online').hidden = !ok;
+}
+
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const mmss = s => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
+
+function row(c) {
+  const link = `player.html?clip=${encodeURIComponent(c.name)}`;
+  if (c.state === 'done') {
+    const bits = [];
+    if (c.notes_count != null) bits.push(`${c.notes_count} notes`);
+    if (c.seconds) bits.push(mmss(c.seconds));
+    if (c.hands_from) bits.push(c.hands_from === 'video' ? 'hands read from the video' : 'hands chosen from the notes');
+    return `<li><a class="clip" href="${link}"><span class="title">${esc(c.title)}</span><span class="meta">${esc(bits.join(' · '))}</span></a>` +
+      (c.kind === 'mine' ? `<button class="remove" data-name="${esc(c.name)}" aria-label="Remove ${esc(c.title)}">Remove</button>` : '') + `</li>`;
+  }
+  if (c.state === 'failed') {
+    return `<li><div class="clip failed"><span class="title">${esc(c.title)}</span><span class="meta">Couldn't transcribe this file. ${esc(c.error || '')}</span></div>` +
+      `<button class="remove" data-name="${esc(c.name)}">Remove</button></li>`;
+  }
+  const t = c.state === 'working' ? `Transcribing… ${c.working_for || 0} s` : 'Waiting its turn';
+  return `<li><div class="clip busy"><span class="title">${esc(c.title)}</span><span class="meta">${t}</span></div></li>`;
+}
+
+async function refresh() {
+  clearTimeout(timer);
+  let busy = false;
+  try {
+    const list = await (await fetch(API + '/api/clips', { cache: 'no-store' })).json();
+    setOnline(true);
+    const mine = list.filter(c => c.kind === 'mine'), demo = list.filter(c => c.kind === 'demo');
+    $('mine').innerHTML = mine.map(row).join(''); $('mineHead').hidden = !mine.length;
+    $('demo').innerHTML = demo.map(row).join(''); $('demoHead').hidden = !demo.length;
+    busy = mine.some(c => c.state === 'waiting' || c.state === 'working');
+  } catch (e) { setOnline(false); }
+  timer = setTimeout(refresh, busy ? 1000 : (online ? 4000 : 2500));
+}
+
+function upload(file) {
+  const li = document.createElement('li');
+  li.innerHTML = `<span>${esc(file.name)}</span><progress max="1" value="0"></progress><span class="pct">0%</span>`;
+  $('uploads').appendChild(li);
+  const x = new XMLHttpRequest();
+  x.open('POST', API + '/api/upload?name=' + encodeURIComponent(file.name));
+  x.upload.onprogress = e => { if (e.lengthComputable) { li.querySelector('progress').value = e.loaded / e.total; li.querySelector('.pct').textContent = Math.round(100 * e.loaded / e.total) + '%'; } };
+  x.onload = () => {
+    if (x.status === 200) { li.remove(); refresh(); }
+    else { let m = 'Upload failed.'; try { m = JSON.parse(x.responseText).error; } catch (e) {} li.innerHTML = `<span>${esc(file.name)}</span><span class="err">${esc(m)}</span>`; }
+  };
+  x.onerror = () => { li.innerHTML = `<span>${esc(file.name)}</span><span class="err">Couldn't reach the engine. Is the worker still running?</span>`; };
+  x.send(file);
+}
+
+$('file').onchange = e => { [...e.target.files].forEach(upload); e.target.value = ''; };
+const drop = $('drop');
+['dragenter', 'dragover'].forEach(n => drop.addEventListener(n, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach(n => drop.addEventListener(n, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => [...e.dataTransfer.files].forEach(upload));
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', e => e.preventDefault());
+
+document.addEventListener('click', async e => {
+  const b = e.target.closest('.remove');
+  if (!b) return;
+  if (!confirm(`Remove "${b.dataset.name}"? The file is deleted from the inbox folder on this Mac.`)) return;
+  await fetch(API + '/api/clips/' + encodeURIComponent(b.dataset.name), { method: 'DELETE' });
+  refresh();
+});
+
+refresh();
+</script>
+</body>
+</html>
