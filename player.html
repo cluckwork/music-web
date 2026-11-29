@@ -50,7 +50,9 @@
       <button id="paintL" aria-pressed="false"><span class="key" style="background:#f2a65a;margin-left:0"></span>Left</button>
       <button id="paintR" aria-pressed="true"><span class="key" style="background:#6aa8ff;margin-left:0"></span>Right</button>
       <button id="undo" disabled>Undo</button>
-      <span id="fixhint">Click a note, or drag across several, to give them this hand. Scroll to move through the song.</span>
+      <button id="next" hidden aria-label="Go to the next note to check">Next to check</button>
+      <button id="right" hidden disabled aria-label="This note's hand looks right">Looks right</button>
+      <span id="fixhint" aria-live="polite">Click a note, or drag across several, to give them this hand. Scroll to move through the song.</span>
     </span>
     <span id="legend"></span>
     <span id="msg"></span>
@@ -74,6 +76,13 @@ const canvas = $('c'), g = canvas.getContext('2d');
 let pedal = 0;
 let fixing = false, paint = 'right', sel = null, undo = [], clipName = null, canFix = false;
 let media = null, notes = [], missed = [], sustain = [], checking = false, stats = null;
+// Notes to check: the engine says how sure it is of each hand (hand_sure, 0 to 1; older files have none).
+// Below SURE a note is drawn lighter with a thin outline. These hold most of the mistakes, not all of them.
+const SURE = 0.9;
+const CALM = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+let hadDoubt = false, target = null, targetAt = 0, jumpT = -1;
+const doubtful = n => !n.fixed && typeof n.hand_sure === 'number' && n.hand_sure < SURE;
+const toCheck = () => notes.filter(doubtful).sort((a, b) => a.start - b.start || a.pitch - b.pitch);
 
 function whiteIndex(p) { let n = 0; for (let k = LO; k < p; k++) if (!isBlack(k)) n++; return n; }
 const WHITE_COUNT = whiteIndex(HI) + 1;
@@ -109,9 +118,14 @@ function legend() {
       sw(C.miss, `missed ${stats.missed.length}`, true) +
       (stats.handKnown ? ` &nbsp;·&nbsp; correct hand ${stats.handRight}/${stats.handKnown}` : '');
   } else {
-    const hands = notes.some(n => n.hand);
-    $('legend').innerHTML = hands ? sw(C.right, 'right hand') + sw(C.left, 'left hand') : '';
+    const hands = notes.some(n => n.hand), k = toCheck().length;
+    $('legend').innerHTML = (hands ? sw(C.right, 'right hand') + sw(C.left, 'left hand') : '') +
+      (hands && k ? `<span id="tocheck"><span class="key" style="background:rgba(185,188,198,.3);box-shadow:inset 0 0 0 1px ${C.none}"></span>${k} ${k === 1 ? 'note' : 'notes'} to check</span>` : '');
   }
+  const k = toCheck().length;
+  $('next').hidden = $('right').hidden = !hadDoubt;
+  $('next').disabled = !k; $('next').textContent = k ? 'Next to check' : 'Nothing left to check';
+  $('right').disabled = !(target && doubtful(target));
 }
 
 function draw() {
@@ -140,8 +154,14 @@ function draw() {
       const yt = Math.max(0, y(n.ring));
       if (y1 > yt) { g.globalAlpha = 0.18; g.fillStyle = color; g.fillRect(r.x + r.w * 0.3, yt, r.w * 0.4, Math.min(fallH, y1) - yt); g.globalAlpha = 1; }
     }
-    g.globalAlpha = 0.45 + 0.55 * ((n.velocity || 80) / 127);
+    const doubt = !checking && doubtful(n);
+    g.globalAlpha = doubt ? 0.3 : 0.45 + 0.55 * ((n.velocity || 80) / 127);
     g.fillStyle = color; g.beginPath(); g.roundRect(r.x + 1, top, r.w - 2, h, 3); g.fill(); g.globalAlpha = 1;
+    if (doubt) { g.strokeStyle = color; g.lineWidth = 1; g.beginPath(); g.roundRect(r.x + 1.5, top + 0.5, r.w - 3, h - 1, 3); g.stroke(); }
+    if (n === target && fixing) {   // the note "Next to check" went to: a white ring that settles around it
+      const out = 3 + (CALM ? 0 : 9 * Math.max(0, 1 - (performance.now() - targetAt) / 260));
+      g.strokeStyle = '#ffffff'; g.lineWidth = 2; g.beginPath(); g.roundRect(r.x - out, top - out, r.w + 2 * out, h + 2 * out, 3 + out); g.stroke();
+    }
     if (n.fixed && fixing) { g.strokeStyle = '#ffffff'; g.lineWidth = 1.5; g.beginPath(); g.roundRect(r.x + 1.5, top + 0.5, r.w - 3, h - 1, 3); g.stroke(); }
     n._box = [r.x, top, r.w, h];
     if (n.start <= t && t < n.end) down.set(n.pitch, color);
@@ -176,10 +196,11 @@ async function load(mediaUrl, notesUrl, truthUrl, isVideo) {
   media.src = mediaUrl; media.controls = true; media.playsInline = true;
   (isVideo ? $('video') : $('audio')).appendChild(media);
   $('transport').hidden = !isVideo; wire(media);
-  notes = []; missed = []; sustain = []; stats = null;
+  notes = []; missed = []; sustain = []; stats = null; hadDoubt = false; target = null;
   try {
     const est = await (await fetch(notesUrl)).json();
     notes = est.notes; sustain = est.sustain || [];
+    hadDoubt = notes.some(n => typeof n.hand_sure === 'number' && n.hand_sure < SURE);
     // how long each note keeps ringing: to where the pedal lifts, or the same key is struck again
     const next = new Map();
     for (let i = notes.length - 1; i >= 0; i--) {
@@ -214,6 +235,8 @@ $('paintL').onclick = () => setPaint('left'); $('paintR').onclick = () => setPai
 $('fix').onclick = () => {
   fixing = !fixing; $('fix').setAttribute('aria-pressed', fixing); $('fixtools').hidden = !fixing;
   $('stage').classList.toggle('fixing', fixing); if (fixing && media) media.pause();
+  if (!fixing) target = null;
+  legend();
 };
 let sending = Promise.resolve();                    // corrections are sent one after another, in the order made
 function sendFixes(list) { sending = sending.then(() => sendNow(list)); return sending; }
@@ -221,7 +244,8 @@ async function sendNow(list) {
   try {
     const r = await fetch(API + '/api/fix', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ clip: clipName, fixes: list }) });
     if (!r.ok) throw new Error();
-    $('fixhint').textContent = `Saved. ${(await r.json()).fixes} notes corrected in this song.`;
+    const saved = (await r.json()).fixes, k = toCheck().length;
+    $('fixhint').textContent = hadDoubt ? (k ? `Saved. ${k} left to check.` : 'Saved. Nothing left to check.') : `Saved. ${saved} notes corrected in this song.`;
   } catch (e) { $('fixhint').textContent = "Couldn't save that: the engine did not answer. Is the worker running?"; }
 }
 function paintNotes(hit) {
@@ -237,6 +261,26 @@ $('undo').onclick = () => {
   for (const u of last) { u.n.hand = u.hand; u.n.fixed = u.fixed; }
   $('undo').disabled = !undo.length; legend();
   sendFixes(last.map(u => ({ pitch: u.n.pitch, start: u.n.start, hand: u.fixed ? u.hand : null })));
+};
+// "Next to check" pauses and moves the song so the next note to check sits a little above the keys.
+// "Looks right" saves the note with the hand it already has, the same way a correction is saved, and moves on.
+function nextToCheck() {
+  const list = toCheck();
+  if (!list.length || !media) { target = null; legend(); return; }
+  const here = target && Math.abs(media.currentTime - jumpT) < 0.02;     // still where the last jump left the song
+  const later = here ? (n => n.start > target.start || (n.start === target.start && n.pitch > target.pitch)) : (n => n.start >= media.currentTime);
+  target = list.find(n => n !== target && later(n)) || list[0];
+  media.pause();
+  jumpT = Math.max(0, target.start - 0.35 * LOOKAHEAD); media.currentTime = jumpT; targetAt = performance.now();
+  $('fixhint').textContent = `Is this the ${target.hand} hand? Click it to change it, or press Looks right. Other notes can be wrong too.`;
+  legend();
+}
+$('next').onclick = nextToCheck;
+$('right').onclick = () => {
+  const n = target; if (!n || !doubtful(n)) return;
+  undo.push([{ n, hand: n.hand, fixed: false }]); n.fixed = true; $('undo').disabled = false;
+  sendFixes([{ pitch: n.pitch, start: n.start, hand: n.hand }]);
+  nextToCheck();
 };
 const at = e => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
 canvas.addEventListener('pointerdown', e => { if (!fixing) return; const [x, y] = at(e); sel = { x0: x, y0: y, x1: x, y1: y }; canvas.setPointerCapture(e.pointerId); });
