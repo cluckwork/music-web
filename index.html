@@ -10,7 +10,10 @@
 <main class="page">
   <header class="top">
     <h1>Falling notes</h1>
-    <p class="engine" id="engine" role="status"><span class="dot"></span><span id="engineText">Looking for the engine on this computer…</span></p>
+    <div class="top-right">
+      <a class="freeplay-btn" href="player.html?mode=freeplay">Free play (MIDI)</a>
+      <p class="engine" id="engine" role="status"><span class="dot"></span><span id="engineText">Looking for the engine on this computer…</span></p>
+    </div>
   </header>
 
   <section id="offline" class="panel" hidden>
@@ -23,118 +26,267 @@
 
   <section id="online" hidden>
     <label class="drop" id="drop" for="file">
-      <input type="file" id="file" accept="video/*,audio/*,.mkv,.flac" multiple>
-      <strong>Drop a piano video or recording here</strong>
-      <span>or choose a file, or paste a link below. Any angle, sideways included. It stays on this Mac.</span>
+      <input type="file" id="file" accept="video/*,audio/*,.mkv,.flac,.mid,.midi" multiple>
+      <strong>Drop a piano video, audio, or MIDI file here</strong>
+      <span>or choose a file, or paste a link below. MIDI files open instantly. It stays on this Mac.</span>
     </label>
     <form class="link" id="linkForm">
       <label for="link">Or paste a link</label>
       <div class="linkrow">
-        <input type="url" id="link" name="link" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off" spellcheck="false" required>
+        <input type="text" inputmode="url" id="link" name="link" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off" spellcheck="false" required>
         <button type="submit" id="linkGo">Get notes</button>
       </div>
+      <div class="opts">
+        <label for="modeSel">Mode:</label>
+        <select id="modeSel" aria-label="Transcription mode" style="background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:4px 8px;font:inherit;max-width:100%;min-width:0;flex:1">
+          <option value="off" selected>Solo piano (exact)</option>
+          <option value="auto">Band + piano (isolate stem)</option>
+          <option value="arrange">Any song → Piano cover</option>
+        </select>
+      </div>
       <p class="err" id="linkErr" role="alert" hidden></p>
+      <p class="okmsg" id="linkOk" role="status" hidden></p>
     </form>
     <ul class="uploads" id="uploads" aria-live="polite"></ul>
 
     <h2 id="mineHead" hidden>Yours</h2>
+    <div class="libbar" id="libBar" hidden>
+      <input type="search" id="libSearch" placeholder="Search title or key…" aria-label="Search clips">
+      <select id="libFilter" aria-label="Filter by status">
+        <option value="all" selected>All songs</option>
+        <option value="learning">Learning</option>
+        <option value="mastered">Mastered</option>
+        <option value="fav">Favorites</option>
+      </select>
+      <select id="libSort" aria-label="Sort songs">
+        <option value="recent" selected>Recent</option>
+        <option value="hard">Hardest first</option>
+        <option value="easy">Easiest first</option>
+        <option value="bpm">BPM</option>
+        <option value="title">Title</option>
+      </select>
+    </div>
     <ul class="clips" id="mine"></ul>
     <h2 id="demoHead" hidden>Test clips</h2>
     <ul class="clips" id="demo"></ul>
   </section>
 </main>
 
+<script src="waterfall.js"></script>
 <script>
 const LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname);
 const API = LOCAL ? '' : 'http://localhost:8791';
 const $ = id => document.getElementById(id);
-let online = null, timer = null;
+const esc = Waterfall.escHtml;
+const mmss = Waterfall.mmss;
+let online = null, timer = null, reqSeq = 0, inflight = null, latestMine = [];
+const lastHtml = { mine: null, demo: null };
+let clipTags = {};
+try { clipTags = JSON.parse(localStorage.getItem('clipTags') || '{}') || {}; } catch (e) {}
+const TAG_ORDER = ['', 'learning', 'mastered', 'fav'];
+const TAG_LABELS = { '': 'Tag', learning: 'Learning', mastered: 'Mastered', fav: '★ Fav' };
+function saveTags() { try { localStorage.setItem('clipTags', JSON.stringify(clipTags)); } catch (e) {} }
 
-function setOnline(ok) {
-  if (ok === online) return;
+function setOnline(ok, msg) {
+  if (ok === online && !msg) return;
   online = ok;
   $('engine').dataset.state = ok ? 'on' : 'off';
-  $('engineText').textContent = ok ? 'Engine running on this Mac' : 'Engine not found on this computer';
+  $('engineText').textContent = msg || (ok ? 'Engine running on this Mac' : 'Engine not found on this computer');
   $('offline').hidden = ok; $('online').hidden = !ok;
 }
-
-const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const mmss = s => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
 
 function row(c) {
   const link = `player.html?clip=${encodeURIComponent(c.name)}`;
   if (c.state === 'done') {
     const bits = [];
-    if (c.notes_count != null) bits.push(`${c.notes_count} notes`);
-    if (c.seconds) bits.push(mmss(c.seconds));
-    if (c.hands_from) bits.push(c.hands_from === 'video' ? 'hands read from the video' : 'hands chosen from the notes');
-    return `<li><a class="clip" href="${link}"><span class="title">${esc(c.title)}</span><span class="meta">${esc(bits.join(' · '))}</span></a>` +
+    if (c.notes_count != null) bits.push(`${Number(c.notes_count)} notes`);
+    if (c.seconds) bits.push(mmss(Number(c.seconds)));
+    if (c.bpm) bits.push(`${Math.round(Number(c.bpm))} BPM`);
+    if (c.key) bits.push(String(c.key));
+    if (c.hands_from) bits.push(c.hands_from === 'video' ? 'video hands' : (c.hands_from === 'midi' ? 'MIDI tracks' : 'note hands'));
+    const st = c.difficulty_stars ? `<span class="stars" title="Difficulty ${c.difficulty_stars}/5">${'★'.repeat(c.difficulty_stars)}${'☆'.repeat(5 - c.difficulty_stars)}</span>` : '';
+    const tag = clipTags[c.name] || '';
+    const tagBtn = c.kind === 'mine' ? `<button type="button" class="tagbtn" data-clip="${esc(c.name)}" data-tag="${esc(tag)}" title="Cycle status: Learning / Mastered / Favorite">${esc(TAG_LABELS[tag] || 'Tag')}</button>` : '';
+    return `<li><a class="clip" href="${link}"><span class="title">${esc(c.title)}</span><span class="meta">${st}${esc(bits.join(' · '))}</span></a>` +
+      tagBtn +
       (c.kind === 'mine' ? `<button class="remove" data-name="${esc(c.name)}" aria-label="Remove ${esc(c.title)}">Remove</button>` : '') + `</li>`;
   }
   if (c.state === 'failed') {
     return `<li><div class="clip failed"><span class="title">${esc(c.title)}</span><span class="meta">${c.from_link ? "Couldn't download this link." : "Couldn't transcribe this file."} ${esc(c.error || '')}</span></div>` +
       `<button class="remove" data-name="${esc(c.name)}">Remove</button></li>`;
   }
-  if (c.state === 'fetching') return `<li><div class="clip busy"><span class="title">${esc(c.title)}</span><span class="meta">Downloading…${c.pct != null ? ' ' + c.pct + '%' : ''}</span></div></li>`;
-  const t = c.state === 'working' ? `Transcribing… ${c.working_for || 0} s` : 'Waiting its turn';
-  return `<li><div class="clip busy"><span class="title">${esc(c.title)}</span><span class="meta">${t}</span></div></li>`;
+  if (c.state === 'fetching') {
+    const pct = c.pct != null ? ' ' + Number(c.pct) + '%' : '';
+    const bar = c.pct != null ? `<progress class="prog" max="100" value="${Number(c.pct)}"></progress>` : '';
+    return `<li><div class="clip busy"><span class="title">${esc(c.title)}</span><span class="meta">Downloading…${pct}</span>${bar}</div>` +
+      `<button class="remove" data-name="${esc(c.name)}" aria-label="Cancel ${esc(c.title)}">Cancel</button></li>`;
+  }
+  if (c.state === 'working') {
+    const label = c.detail ? c.detail.charAt(0).toUpperCase() + c.detail.slice(1) : 'Transcribing…';
+    const pct = c.pct != null ? Number(c.pct) : null;
+    const t = `${esc(label)} · ${Number(c.working_for || 0)} s`;
+    const bar = pct != null ? `<progress class="prog" max="100" value="${pct}"></progress>` : '';
+    return `<li><div class="clip busy"><span class="title">${esc(c.title)}</span><span class="meta">${t}</span>${bar}</div></li>`;
+  }
+  return `<li><div class="clip busy"><span class="title">${esc(c.title)}</span><span class="meta">Waiting its turn</span></div></li>`;
 }
+
+function renderList(id, headId, items) {
+  const html = items.map(row).join('');
+  $(headId).hidden = !items.length;
+  if (lastHtml[id] === html) return; // skip DOM replacement when nothing changed so keyboard focus & clicks stay intact
+  lastHtml[id] = html;
+  $(id).innerHTML = html;
+}
+
+function renderMine() {
+  $('libBar').hidden = latestMine.length < 2;
+  const q = ($('libSearch').value || '').trim().toLowerCase();
+  const filt = $('libFilter').value || 'all';
+  const srt = $('libSort').value || 'recent';
+  let items = latestMine.filter(c => {
+    if (q) {
+      const hay = `${c.title || ''} ${c.key || ''} ${c.bpm || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    if (filt !== 'all' && (clipTags[c.name] || '') !== filt) return false;
+    return true;
+  });
+  if (srt === 'hard') items = items.slice().sort((a, b) => (b.difficulty_score || 0) - (a.difficulty_score || 0));
+  else if (srt === 'easy') items = items.slice().sort((a, b) => (a.difficulty_score || 999) - (b.difficulty_score || 999));
+  else if (srt === 'bpm') items = items.slice().sort((a, b) => (b.bpm || 0) - (a.bpm || 0));
+  else if (srt === 'title') items = items.slice().sort((a, b) => (a.title || '').localeCompare(b.title || ''));
+  renderList('mine', 'mineHead', items);
+  if (latestMine.length) $('mineHead').hidden = false;
+}
+$('libSearch').oninput = renderMine;
+$('libFilter').onchange = renderMine;
+$('libSort').onchange = renderMine;
+document.addEventListener('click', e => {
+  const tb = e.target.closest('.tagbtn');
+  if (!tb) return;
+  const nm = tb.dataset.clip;
+  const cur = clipTags[nm] || '';
+  const nxt = TAG_ORDER[(TAG_ORDER.indexOf(cur) + 1) % TAG_ORDER.length];
+  if (nxt) clipTags[nm] = nxt; else delete clipTags[nm];
+  saveTags();
+  lastHtml.mine = null;
+  renderMine();
+});
 
 async function refresh() {
   clearTimeout(timer);
+  if (inflight) inflight.abort();
+  const seq = ++reqSeq;
+  const ctrl = new AbortController();
+  inflight = ctrl;
   let busy = false;
   try {
-    const list = await (await fetch(API + '/api/clips', { cache: 'no-store' })).json();
+    const r = await fetch(API + '/api/clips', { cache: 'no-store', signal: ctrl.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const list = await r.json();
+    if (seq !== reqSeq || !Array.isArray(list)) return;
     setOnline(true);
-    const mine = list.filter(c => c.kind === 'mine'), demo = list.filter(c => c.kind === 'demo');
-    $('mine').innerHTML = mine.map(row).join(''); $('mineHead').hidden = !mine.length;
-    $('demo').innerHTML = demo.map(row).join(''); $('demoHead').hidden = !demo.length;
-    busy = mine.some(c => ['waiting', 'working', 'fetching'].includes(c.state));
-  } catch (e) { setOnline(false); }
-  timer = setTimeout(refresh, busy ? 1000 : (online ? 4000 : 2500));
+    latestMine = list.filter(c => c.kind === 'mine');
+    const demo = list.filter(c => c.kind === 'demo');
+    renderMine();
+    renderList('demo', 'demoHead', demo);
+    busy = latestMine.some(c => ['waiting', 'working', 'fetching'].includes(c.state));
+  } catch (e) {
+    if (e.name === 'AbortError' || seq !== reqSeq) return;
+    if (/^HTTP \d+/.test(e.message)) setOnline(true, `Engine error (${e.message})`);
+    else setOnline(false);
+  }
+  if (seq !== reqSeq) return;
+  const delay = document.hidden ? 10000 : (busy ? 1000 : (online ? 4000 : 2500));
+  timer = setTimeout(refresh, delay);
 }
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 
 function upload(file) {
   const li = document.createElement('li');
   li.innerHTML = `<span>${esc(file.name)}</span><progress max="1" value="0"></progress><span class="pct">0%</span>`;
   $('uploads').appendChild(li);
+  const showErr = msg => {
+    li.innerHTML = `<span>${esc(file.name)}</span><span class="err">${esc(msg)}</span><button type="button" class="dismiss">Dismiss</button>`;
+    li.querySelector('.dismiss').onclick = () => li.remove();
+  };
   const x = new XMLHttpRequest();
-  x.open('POST', API + '/api/upload?name=' + encodeURIComponent(file.name));
-  x.upload.onprogress = e => { if (e.lengthComputable) { li.querySelector('progress').value = e.loaded / e.total; li.querySelector('.pct').textContent = Math.round(100 * e.loaded / e.total) + '%'; } };
+  const mode = $('modeSel') ? $('modeSel').value : 'off';
+  const stems = mode !== 'off' ? '&stems=' + encodeURIComponent(mode) : '';
+  x.open('POST', API + '/api/upload?name=' + encodeURIComponent(file.name) + stems);
+  x.setRequestHeader('X-Music-Engine', '1');
+  x.upload.onprogress = e => {
+    if (e.lengthComputable) {
+      li.querySelector('progress').value = e.loaded / e.total;
+      li.querySelector('.pct').textContent = Math.round(100 * e.loaded / e.total) + '%';
+    }
+  };
   x.onload = () => {
     if (x.status === 200) { li.remove(); refresh(); }
-    else { let m = 'Upload failed.'; try { m = JSON.parse(x.responseText).error; } catch (e) {} li.innerHTML = `<span>${esc(file.name)}</span><span class="err">${esc(m)}</span>`; }
+    else { let m = 'Upload failed.'; try { m = JSON.parse(x.responseText).error || m; } catch (e) {} showErr(m); }
   };
-  x.onerror = () => { li.innerHTML = `<span>${esc(file.name)}</span><span class="err">Couldn't reach the engine. Is the worker still running?</span>`; };
+  x.onerror = () => showErr("Couldn't reach the engine. Is the worker still running?");
   x.send(file);
 }
 
 $('file').onchange = e => { [...e.target.files].forEach(upload); e.target.value = ''; };
 const drop = $('drop');
-['dragenter', 'dragover'].forEach(n => drop.addEventListener(n, e => { e.preventDefault(); drop.classList.add('over'); }));
-['dragleave', 'drop'].forEach(n => drop.addEventListener(n, e => { e.preventDefault(); drop.classList.remove('over'); }));
-drop.addEventListener('drop', e => [...e.dataTransfer.files].forEach(upload));
+let dragDepth = 0;
+drop.addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; drop.classList.add('over'); });
+drop.addEventListener('dragover', e => { e.preventDefault(); });
+drop.addEventListener('dragleave', e => { e.preventDefault(); dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) drop.classList.remove('over'); });
+drop.addEventListener('drop', e => { e.preventDefault(); dragDepth = 0; drop.classList.remove('over'); [...e.dataTransfer.files].forEach(upload); });
 window.addEventListener('dragover', e => e.preventDefault());
 window.addEventListener('drop', e => e.preventDefault());
 
 $('linkForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const err = $('linkErr'), go = $('linkGo'); err.hidden = true; go.disabled = true;
+  const err = $('linkErr'), ok = $('linkOk'), go = $('linkGo');
+  err.hidden = true; ok.hidden = true; go.disabled = true;
+  let url = $('link').value.trim();
+  if (url && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url)) url = 'https://' + url;
+  const stems = $('modeSel') ? $('modeSel').value : 'off';
   try {
-    const r = await fetch(API + '/api/link', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ url: $('link').value.trim() }) });
+    const r = await fetch(API + '/api/link', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Music-Engine': '1' },
+      body: JSON.stringify({ url, stems })
+    });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(r.status === 404 ? 'The engine on this Mac is an older one. Restart the worker, then try again.' : (j.error || 'That link didn\'t work.'));
-    $('link').value = ''; refresh();
-  } catch (x) { err.textContent = x.message === 'Failed to fetch' ? "Couldn't reach the engine. Is the worker still running?" : x.message; err.hidden = false; }
+    $('link').value = '';
+    if (j.cached && j.clip) {
+      ok.innerHTML = `Already transcribed — <a href="player.html?clip=${encodeURIComponent(j.clip)}">open "${esc(j.clip)}" now</a>`;
+      ok.hidden = false;
+    }
+    refresh();
+  } catch (x) {
+    err.textContent = x.message === 'Failed to fetch' ? "Couldn't reach the engine. Is the worker still running?" : x.message;
+    err.hidden = false;
+  }
   go.disabled = false;
 });
 
 document.addEventListener('click', async e => {
   const b = e.target.closest('.remove');
   if (!b) return;
-  if (!b.dataset.name.startsWith('link:') && !confirm(`Remove "${b.dataset.name}"? The file is deleted from the inbox folder on this Mac.`)) return;
-  await fetch(API + '/api/clips/' + encodeURIComponent(b.dataset.name), { method: 'DELETE' });
-  refresh();
+  const isLink = b.dataset.name.startsWith('link:');
+  if (!isLink && !confirm(`Remove "${b.dataset.name}"? The file is deleted from the inbox folder on this Mac.`)) return;
+  b.disabled = true;
+  try {
+    const r = await fetch(API + '/api/clips/' + encodeURIComponent(b.dataset.name), {
+      method: 'DELETE',
+      headers: { 'X-Music-Engine': '1' }
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    refresh();
+  } catch (err) {
+    b.disabled = false;
+    $('linkErr').textContent = 'Could not remove that clip: ' + err.message;
+    $('linkErr').hidden = false;
+  }
 });
 
 refresh();
