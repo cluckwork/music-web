@@ -10,6 +10,7 @@
   let ctx = null;
   let master = null;
   let comp = null;
+  let masterGain = 0.55;
   const active = new Set();
 
   // Optional Salamander Grand Piano sample bank (15 sparse anchor notes ~1.2 MB total, cached in memory)
@@ -22,6 +23,7 @@
   const buffers = new Map();
   let samplesLoading = false;
   let samplesReady = false;
+  const MAX_VOICES = 48;
 
   function ensure() {
     if (!ctx) {
@@ -29,13 +31,13 @@
       if (!AC) return null;
       ctx = new AC();
       comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -14;
+      comp.threshold.value = -10;
       comp.knee.value = 18;
       comp.ratio.value = 6;
       comp.attack.value = 0.003;
       comp.release.value = 0.15;
       master = ctx.createGain();
-      master.gain.value = 0.45;
+      master.gain.value = masterGain;
       master.connect(comp);
       comp.connect(ctx.destination);
     }
@@ -53,7 +55,18 @@
       if (!r.ok) return;
       const ab = await r.arrayBuffer();
       const buf = await c.decodeAudioData(ab);
-      buffers.set(midi, buf);
+      let trimSec = 0;
+      if (buf && buf.length > 0 && buf.sampleRate > 0) {
+        const ch = buf.getChannelData(0);
+        const maxScan = Math.min(ch.length, Math.round(0.08 * buf.sampleRate));
+        for (let i = 0; i < maxScan; i++) {
+          if (Math.abs(ch[i]) >= 0.0025) {
+            trimSec = i / buf.sampleRate;
+            break;
+          }
+        }
+      }
+      buffers.set(midi, { buf, trimSec });
     })).then(() => {
       samplesLoading = false;
       samplesReady = buffers.size >= 8;
@@ -73,33 +86,49 @@
     return 440 * Math.pow(2, (pitch - 69) / 12);
   }
 
-  function noteOn(pitch, velocity = 80, duration = 0.8) {
+  function noteOn(pitch, velocity = 80, duration = 0.8, when = null) {
     const c = ensure();
     if (!c) return;
-    const now = c.currentTime;
-    const vel = Math.max(0.08, Math.min(1, (velocity || 80) / 127));
-    const dur = Math.max(0.08, Math.min(6.0, duration || 0.6));
+    const now = (when !== null && when !== undefined) ? Math.max(c.currentTime, Number(when)) : c.currentTime;
+    const vel = Math.pow(Math.max(0.08, Math.min(1, (velocity || 80) / 127)), 1.15);
+    const dur = Math.max(0.08, Math.min(8.0, duration || 0.6));
+    const rel = pitch < 48 ? 0.42 : pitch > 78 ? 0.24 : 0.32;
+    if (active.size >= MAX_VOICES) {
+      const oldest = active.values().next().value;
+      if (oldest) {
+        active.delete(oldest);
+        try {
+          oldest.env.gain.cancelScheduledValues(now);
+          oldest.env.gain.setValueAtTime(Math.max(0.0001, oldest.env.gain.value), now);
+          oldest.env.gain.exponentialRampToValueAtTime(0.0001, now + 0.03);
+          for (const o of oldest.oscs) o.stop(now + 0.035);
+        } catch (e) {}
+      }
+    }
     const panVal = Math.max(-0.65, Math.min(0.65, ((pitch - 60) / 44) * 0.65));
     const out = c.createStereoPanner ? c.createStereoPanner() : null;
     if (out) { out.pan.setValueAtTime(panVal, now); out.connect(master); }
     const dest = out || master;
 
-    // Prefer real Salamander Grand sample when loaded
+    // Prefer real Salamander Grand sample when loaded (trimming MP3 encoder priming silence)
     const anch = samplesReady ? nearestAnchor(pitch) : null;
     if (anch) {
-      const [baseMidi, buf] = anch;
+      const [baseMidi, entry] = anch;
       const src = c.createBufferSource();
-      src.buffer = buf;
+      src.buffer = entry.buf || entry;
+      const trimSec = entry.trimSec || 0;
       src.playbackRate.setValueAtTime(Math.pow(2, (pitch - baseMidi) / 12), now);
       const env = c.createGain();
       const peak = 0.95 * vel;
-      env.gain.setValueAtTime(peak, now);
+      env.gain.setValueAtTime(0.0001, now);
+      env.gain.linearRampToValueAtTime(peak, now + 0.003);
       env.gain.setValueAtTime(peak, now + Math.max(0.04, dur));
-      env.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.25);
+      env.gain.exponentialRampToValueAtTime(Math.max(0.0005, peak * 0.30), now + dur + rel * 0.45);
+      env.gain.exponentialRampToValueAtTime(0.0001, now + dur + rel);
       src.connect(env);
       env.connect(dest);
-      const stopAt = now + dur + 0.28;
-      src.start(now);
+      const stopAt = now + dur + rel + 0.04;
+      src.start(now, trimSec);
       src.stop(stopAt);
       const handle = { oscs: [src], env, out, filt: null, stopAt };
       active.add(handle);
@@ -124,7 +153,7 @@
     env.gain.setValueAtTime(0.0001, now);
     env.gain.linearRampToValueAtTime(peak, now + 0.006);
     env.gain.exponentialRampToValueAtTime(Math.max(0.0005, peak * 0.35), now + Math.min(0.45, dur * 0.6));
-    env.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.18);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + dur + rel);
 
     filt.connect(env);
     env.connect(dest);
@@ -135,7 +164,7 @@
       { mult: 2.0, type: 'sine', gain: 0.28 * vel, detune: 1.4 },
       { mult: 3.0, type: 'sine', gain: 0.11 * vel, detune: -1.8 },
     ];
-    const stopAt = now + dur + 0.22;
+    const stopAt = now + dur + rel + 0.04;
     for (const sp of specs) {
       if (freq * sp.mult > 16000) continue;
       const o = c.createOscillator();
@@ -193,19 +222,39 @@
     active.clear();
   }
 
-  function triggerRange(notes, tPrev, tNow, focusHand, rate) {
-    if (!notes || !notes.length || tNow <= tPrev || tNow - tPrev > 0.35) return;
-    const sp = Math.max(0.25, rate || 1);
-    const startIdx = root.Waterfall ? root.Waterfall.lowerBoundStart(notes, tPrev) : 0;
-    for (let i = startIdx; i < notes.length; i++) {
-      const n = notes[i];
-      if (n.start > tNow) break;
-      if (n.start <= tPrev) continue;
-      if (focusHand && focusHand !== 'both' && n.hand && n.hand !== focusHand) continue;
-      const dur = Math.max(0.08, ((n.ring || n.end) - n.start) / sp);
-      noteOn(n.pitch, n.velocity || 80, dur);
-    }
+  function setGain(v) {
+    masterGain = Math.max(0.1, Math.min(1.4, Number(v) || 0.55));
+    if (master && ctx) master.gain.setTargetAtTime(masterGain, ctx.currentTime, 0.02);
   }
 
-  root.PianoSynth = { ensure, loadSamples, noteOn, click, stopAll, triggerRange, get samplesReady() { return samplesReady; } };
+  function scheduleRange(notes, mediaT, lastScheduledT, focusHand, rate, lookaheadSec = 0.11) {
+    const sp = Math.max(0.25, rate || 1);
+    const winEnd = mediaT + lookaheadSec * sp;
+    if (!notes || !notes.length || winEnd <= lastScheduledT) return Math.max(lastScheduledT, winEnd);
+    const c = ensure();
+    if (!c) return winEnd;
+    // Compensate browser audio output pipeline latency so piano transients hit with the backing track
+    const lat = Math.min(0.08, Math.max(0, (c.baseLatency || 0) + (c.outputLatency || 0)));
+    const nowCtx = c.currentTime;
+    const scanFrom = Math.max(0, lastScheduledT - 0.02);
+    const startIdx = root.Waterfall ? root.Waterfall.lowerBoundStart(notes, scanFrom) : 0;
+    for (let i = startIdx; i < notes.length; i++) {
+      const n = notes[i];
+      if (n.start > winEnd) break;
+      if (n.start <= lastScheduledT) continue;
+      if (focusHand && focusHand !== 'both' && n.hand && n.hand !== focusHand) continue;
+      const dur = Math.max(0.10, ((n.ring || n.end) - n.start) / sp);
+      const offsetSec = (n.start - mediaT) / sp - lat;
+      if (offsetSec < -0.06) continue;
+      const when = nowCtx + Math.max(0, offsetSec);
+      noteOn(n.pitch, n.velocity || 80, dur, when);
+    }
+    return winEnd;
+  }
+
+  function triggerRange(notes, tPrev, tNow, focusHand, rate) {
+    return scheduleRange(notes, tNow, tPrev, focusHand, rate, 0.0);
+  }
+
+  root.PianoSynth = { ensure, loadSamples, setGain, noteOn, click, stopAll, scheduleRange, triggerRange, get samplesReady() { return samplesReady; } };
 })(window);
