@@ -10,10 +10,14 @@
   let ctx = null;
   let master = null;
   let comp = null;
+  let reverb = null;
+  let reverbSend = null;
   let masterGain = 0.55;
+  let sustainDown = false;
   const active = new Set();
 
-  // Optional Salamander Grand Piano sample bank (15 sparse anchor notes ~1.2 MB total, cached in memory)
+  // Salamander Grand Piano sample bank: tries local /samples/ cache first (100% offline), CDN fallback
+  let localSampleBase = '/samples/';
   const SAMPLE_BASE = 'https://tonejs.github.io/audio/salamander/';
   const ANCHORS = [
     [24, 'C1.mp3'], [30, 'Fs1.mp3'], [36, 'C2.mp3'], [42, 'Fs2.mp3'],
@@ -23,7 +27,36 @@
   const buffers = new Map();
   let samplesLoading = false;
   let samplesReady = false;
+  let lastSampleAttemptAt = 0;
+  const SAMPLE_RETRY_COOLDOWN_MS = 60000;
   const MAX_VOICES = 48;
+
+  function setSampleBase(url) {
+    if (typeof url === 'string' && url) {
+      localSampleBase = url.endsWith('/') ? url : (url + '/');
+    }
+  }
+
+  function buildHallIR(c, seconds = 1.25) {
+    try {
+      const len = Math.max(1024, Math.floor(c.sampleRate * seconds));
+      const ir = c.createBuffer(2, len, c.sampleRate);
+      // Deterministic PRNG for warm, smooth studio hall tail (zero external files)
+      let seed = 1337;
+      const rand = () => { seed = (seed * 16807) % 2147483647; return (seed / 1073741823.5) - 1; };
+      for (let ch = 0; ch < 2; ch++) {
+        const d = ir.getChannelData(ch);
+        let lp = 0;
+        for (let i = 0; i < len; i++) {
+          const t = i / len;
+          const env = Math.pow(1 - t, 3.2) * (i < 440 ? (i / 440) : 1);
+          lp = lp * 0.62 + rand() * 0.38;
+          d[i] = lp * env * 0.45;
+        }
+      }
+      return ir;
+    } catch (e) { return null; }
+  }
 
   function ensure() {
     if (!ctx) {
@@ -39,21 +72,50 @@
       master = ctx.createGain();
       master.gain.value = masterGain;
       master.connect(comp);
+      // Subtle studio hall reverb send (~12% wet)
+      if (ctx.createConvolver) {
+        const ir = buildHallIR(ctx);
+        if (ir) {
+          reverb = ctx.createConvolver();
+          reverb.buffer = ir;
+          reverbSend = ctx.createGain();
+          reverbSend.gain.value = 0.12;
+          master.connect(reverbSend);
+          reverbSend.connect(reverb);
+          reverb.connect(comp);
+        }
+      }
       comp.connect(ctx.destination);
     }
     if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     return ctx;
   }
 
+  async function fetchSampleBuffer(file) {
+    // Prefer local server-cached /samples/ (100% offline); fall back to CDN only if unavailable
+    try {
+      const rLoc = await fetch(localSampleBase + file);
+      if (rLoc.ok) return await rLoc.arrayBuffer();
+    } catch (e) {}
+    try {
+      const rCdn = await fetch(SAMPLE_BASE + file, { mode: 'cors' });
+      if (rCdn.ok) return await rCdn.arrayBuffer();
+    } catch (e) {}
+    return null;
+  }
+
   function loadSamples() {
     if (samplesReady || samplesLoading) return;
+    const nowMs = Date.now();
+    if (lastSampleAttemptAt && (nowMs - lastSampleAttemptAt) < SAMPLE_RETRY_COOLDOWN_MS) return;
     const c = ensure();
     if (!c) return;
     samplesLoading = true;
+    lastSampleAttemptAt = nowMs;
     Promise.allSettled(ANCHORS.map(async ([midi, file]) => {
-      const r = await fetch(SAMPLE_BASE + file, { mode: 'cors' });
-      if (!r.ok) return;
-      const ab = await r.arrayBuffer();
+      if (buffers.has(midi)) return;
+      const ab = await fetchSampleBuffer(file);
+      if (!ab) return;
       const buf = await c.decodeAudioData(ab);
       let trimSec = 0;
       if (buf && buf.length > 0 && buf.sampleRate > 0) {
@@ -118,6 +180,12 @@
       src.buffer = entry.buf || entry;
       const trimSec = entry.trimSec || 0;
       src.playbackRate.setValueAtTime(Math.pow(2, (pitch - baseMidi) / 12), now);
+      // Velocity-mapped hammer-hardness lowpass filter (warm pp, crisp ff)
+      const filt = c.createBiquadFilter();
+      filt.type = 'lowpass';
+      const cut = Math.min(18000, 1400 + Math.pow(vel, 1.35) * 15000);
+      filt.frequency.setValueAtTime(cut, now);
+      filt.Q.value = 0.5;
       const env = c.createGain();
       const peak = 0.95 * vel;
       env.gain.setValueAtTime(0.0001, now);
@@ -125,16 +193,17 @@
       env.gain.setValueAtTime(peak, now + Math.max(0.04, dur));
       env.gain.exponentialRampToValueAtTime(Math.max(0.0005, peak * 0.30), now + dur + rel * 0.45);
       env.gain.exponentialRampToValueAtTime(0.0001, now + dur + rel);
-      src.connect(env);
+      src.connect(filt);
+      filt.connect(env);
       env.connect(dest);
       const stopAt = now + dur + rel + 0.04;
       src.start(now, trimSec);
       src.stop(stopAt);
-      const handle = { oscs: [src], env, out, filt: null, stopAt };
+      const handle = { pitch, oscs: [src], env, out, filt, stopAt, rel, released: false, sustained: false };
       active.add(handle);
       src.onended = () => {
         active.delete(handle);
-        try { env.disconnect(); if (out) out.disconnect(); } catch (e) {}
+        try { env.disconnect(); filt.disconnect(); if (out) out.disconnect(); } catch (e) {}
       };
       return;
     }
@@ -180,7 +249,7 @@
       oscs.push(o);
     }
 
-    const handle = { oscs, env, out, filt, stopAt };
+    const handle = { pitch, oscs, env, out, filt, stopAt, rel, released: false, sustained: false };
     active.add(handle);
     if (oscs[0]) {
       oscs[0].onended = () => {
@@ -190,10 +259,49 @@
     }
   }
 
-  function click(accent = false) {
+  function dampVoice(h, now) {
+    h.released = true;
+    h.sustained = false;
+    const rel = Math.max(0.08, Math.min(0.32, (h.rel || 0.25) * 0.65));
+    try {
+      const cur = Math.max(0.0001, h.env.gain.value || 0.0001);
+      h.env.gain.cancelScheduledValues(now);
+      h.env.gain.setValueAtTime(cur, now);
+      h.env.gain.exponentialRampToValueAtTime(0.0001, now + rel);
+      for (const o of h.oscs) {
+        try { o.stop(now + rel + 0.03); } catch (e) {}
+      }
+    } catch (e) {}
+  }
+
+  function noteOff(pitch) {
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    for (const h of active) {
+      if (h.pitch !== pitch || h.released) continue;
+      if (sustainDown) {
+        h.sustained = true;
+      } else {
+        dampVoice(h, now);
+      }
+    }
+  }
+
+  function setSustain(down) {
+    const next = Boolean(down);
+    if (sustainDown && !next && ctx) {
+      const now = ctx.currentTime;
+      for (const h of active) {
+        if (h.sustained && !h.released) dampVoice(h, now);
+      }
+    }
+    sustainDown = next;
+  }
+
+  function click(accent = false, when = null) {
     const c = ensure();
     if (!c) return;
-    const now = c.currentTime;
+    const now = (when !== null && when !== undefined) ? Math.max(c.currentTime, Number(when)) : c.currentTime;
     const o = c.createOscillator();
     const env = c.createGain();
     o.type = 'sine';
@@ -209,6 +317,7 @@
   }
 
   function stopAll() {
+    sustainDown = false;
     if (!ctx) return;
     const now = ctx.currentTime;
     for (const h of Array.from(active)) {
@@ -256,5 +365,10 @@
     return scheduleRange(notes, tNow, tPrev, focusHand, rate, 0.0);
   }
 
-  root.PianoSynth = { ensure, loadSamples, setGain, noteOn, click, stopAll, scheduleRange, triggerRange, get samplesReady() { return samplesReady; } };
+  root.PianoSynth = {
+    ensure, loadSamples, setSampleBase, setGain, noteOn, noteOff, setSustain, click, stopAll,
+    scheduleRange, triggerRange,
+    get samplesReady() { return samplesReady; },
+    get currentTime() { return ctx ? ctx.currentTime : 0; }
+  };
 })(window);

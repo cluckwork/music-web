@@ -180,12 +180,19 @@
     return [Math.max(LO, lo - 2), Math.min(HI, hi + 2)];
   }
 
-  function simplifyNotes(notes, level) {
-    // Instant client-side Easy / Medium musical simplification (mirrors engine/practice.py)
-    if (!notes || !notes.length || (level !== 'medium' && level !== 'easy')) return new Set(notes || []);
-    const maxPerHand = level === 'easy' ? 2 : 3;
-    const maxSpan = level === 'easy' ? 9 : 12;
-    const minGap = level === 'easy' ? 0.14 : 0.06;
+  const HAND_SPAN_ST = { '8th': 12, '9th': 14, '10th': 16 };
+  const HAND_SPAN_SCALE = { '8th': 0.86, '9th': 1.0, '10th': 1.12 };
+
+  function simplifyNotes(notes, level, handSpan = '9th') {
+    // Instant client-side 4-level musical simplification (mirrors engine/practice.py)
+    const lvl = level === 'medium' ? 'intermediate' : (level || 'original');
+    const spanSt = HAND_SPAN_ST[handSpan] || 14;
+    if (!notes || !notes.length || (lvl === 'original' && handSpan !== '8th')) return new Set(notes || []);
+    let maxPerHand = 5, maxSpan = spanSt, minGap = 0;
+    if (lvl === 'essential') { maxPerHand = 1; maxSpan = Math.min(7, spanSt); minGap = 0.22; }
+    else if (lvl === 'easy') { maxPerHand = 2; maxSpan = Math.min(9, spanSt); minGap = 0.14; }
+    else if (lvl === 'intermediate') { maxPerHand = 3; maxSpan = spanSt; minGap = 0.06; }
+    else if (lvl !== 'original') return new Set(notes || []);
     const kept = new Set();
     const lastKept = { left: -9, right: -9 };
     const n = notes.length;
@@ -204,7 +211,7 @@
       for (const side of ['left', 'right']) {
         let grp = byH[side].sort((a, b) => a.pitch - b.pitch);
         if (!grp.length) continue;
-        if (tSl - lastKept[side] < minGap) {
+        if (minGap > 0 && tSl - lastKept[side] < minGap) {
           const top = grp[grp.length - 1];
           const dur = top.end - top.start;
           if (!(side === 'right' && (dur >= 0.25 || (top.velocity || 64) >= 85))) continue;
@@ -217,7 +224,7 @@
           for (let k = grp.length - 2; k >= 0 && picked.length < maxPerHand; k--) {
             const dp = anchor.pitch - grp[k].pitch;
             if (dp > maxSpan) continue;
-            if (level === 'easy' && dp === 12) continue;
+            if (lvl === 'easy' && dp === 12) continue;
             picked.push(grp[k]);
           }
         } else {
@@ -226,7 +233,7 @@
           for (let k = 1; k < grp.length && picked.length < maxPerHand; k++) {
             const dp = grp[k].pitch - anchor.pitch;
             if (dp > maxSpan) continue;
-            if (level === 'easy' && dp === 12) continue;
+            if (lvl === 'easy' && dp === 12) continue;
             picked.push(grp[k]);
           }
         }
@@ -293,7 +300,7 @@
     }
   }
 
-  function chordStaticCost(pitches, fingers, allBlack) {
+  function chordStaticCost(pitches, fingers, allBlack, spanScale = 1.0) {
     let cost = 0;
     const k = pitches.length;
     if (!allBlack) {
@@ -308,7 +315,8 @@
     for (let i = 0; i < k; i++) {
       const fi = fingers[i], xi = KEY_POS[pitches[i]], row = PAIR_SPANS[fi];
       for (let j = i + 1; j < k; j++) {
-        const [mn, ideal, comf, reach] = row[fingers[j]];
+        const [mn, ideal, comf0, reach0] = row[fingers[j]];
+        const comf = comf0 * spanScale, reach = reach0 * spanScale;
         const dx = Math.abs(KEY_POS[pitches[j]] - xi);
         if (dx < mn) cost += (mn - dx) * 3.0;
         else if (dx > reach) cost += 25.0 + (dx - reach) * 18.0;
@@ -319,7 +327,7 @@
     return cost;
   }
 
-  function solveHandFingering(handNotes, side, candCache) {
+  function solveHandFingering(handNotes, side, candCache, spanScale = 1.0) {
     if (!handNotes.length) return { strains: [], issues: [] };
     const events = [];
     let i = 0;
@@ -332,21 +340,23 @@
       i = j;
     }
     const issues = [];
+    const impSt = spanScale < 0.95 ? 12 : (spanScale > 1.05 ? 17 : 15);
+    const wideSt = spanScale < 0.95 ? 11 : (spanScale > 1.05 ? 15 : 13);
     for (const ev of events) {
       const grp = ev.grp;
       if (grp.length >= 2) {
         const span = grp[grp.length - 1].pitch - grp[0].pitch;
         const endT = Math.max(...grp.map(n => n.end || ev.t));
-        if (span > 15) {
+        if (span > impSt) {
           issues.push({
             start: ev.t, end: endT, pitch: grp[grp.length - 1].pitch, hand: side,
-            kind: 'impossible_stretch', severity: Math.min(1, (span - 13) / 6),
+            kind: 'impossible_stretch', severity: Math.min(1, (span - (impSt - 2)) / 6),
             message: `${side[0].toUpperCase() + side.slice(1)} chord spans ${span} st`
           });
-        } else if (span >= 13) {
+        } else if (span >= wideSt) {
           issues.push({
             start: ev.t, end: endT, pitch: grp[grp.length - 1].pitch, hand: side,
-            kind: 'wide_stretch', severity: (span - 11) / 8,
+            kind: 'wide_stretch', severity: (span - (wideSt - 2)) / 8,
             message: `${side[0].toUpperCase() + side.slice(1)} wide ${span}-st stretch`
           });
         }
@@ -354,7 +364,7 @@
     }
     const sideDir = side === 'right' ? 1 : -1;
     const getCands = pitches => {
-      const ck = side[0] + ':' + pitches.join(',');
+      const ck = side[0] + ':' + spanScale + ':' + pitches.join(',');
       let res = candCache.get(ck);
       if (res) return res;
       const k = pitches.length;
@@ -377,7 +387,7 @@
       const out = [];
       for (const comb of COMBS[m]) {
         const fSeq = side === 'right' ? comb : comb.slice().reverse();
-        const c = chordStaticCost(selP, fSeq, allBlk) + extra;
+        const c = chordStaticCost(selP, fSeq, allBlk, spanScale) + extra;
         let anc = 0;
         for (let u = 0; u < m; u++) anc += KEY_POS[selP[u]] - sideDir * (fSeq[u] - 1);
         out.push({ f: fSeq, c, a: anc / m });
@@ -527,10 +537,11 @@
     return Math.round(Math.max(12, Math.min(100, base)));
   }
 
-  function planFingering(notes, forceAssign = false) {
+  function planFingering(notes, forceAssign = false, handSpan = '9th') {
     if (!notes || !notes.length) {
       return { comfort: 100, left_comfort: 100, right_comfort: 100, label: 'Comfortable', issues: [] };
     }
+    const spanScale = HAND_SPAN_SCALE[handSpan] || 1.0;
     const ordered = notes.filter(n => !n._deleted).slice().sort((a, b) => a.start - b.start || a.pitch - b.pitch);
     const saved = !forceAssign ? ordered.map(n => n.finger) : null;
     const byH = { left: [], right: [] };
@@ -539,8 +550,8 @@
       byH[h].push(n);
     }
     const cache = new Map();
-    const L = solveHandFingering(byH.left, 'left', cache);
-    const R = solveHandFingering(byH.right, 'right', cache);
+    const L = solveHandFingering(byH.left, 'left', cache, spanScale);
+    const R = solveHandFingering(byH.right, 'right', cache, spanScale);
     if (saved) {
       for (let i = 0; i < ordered.length; i++) {
         if (saved[i] >= 1 && saved[i] <= 5) ordered[i].finger = saved[i];

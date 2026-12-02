@@ -59,7 +59,7 @@
       ok: '#5BC289', extra: '#E15249', miss: '#777982', none: '#B9BCC6',
       hitLine: '#FFFFFF', pedal: '#E6E6EA', wait: '#FFD68C',
       ivory: '#F5F5F7', ivoryLow: '#D9D9DE', ivoryLine: '#B4B4BB', ebony: '#141416', ebonyHi: '#2C2C31',
-      keyText: '#63636B', keycap: 'rgba(16, 16, 20, 0.11)', keycapText: '#26262B',
+      keyText: '#52525A', keycap: 'rgba(16, 16, 20, 0.11)', keycapText: '#26262B',
       noteText: '#0D0D0F', onNote: '#0D0D0F', badge: 'rgba(255, 255, 255, 0.70)', select: '#FFFFFF',
       veil: 'rgba(8, 8, 10, 0.64)', count: '#FFFFFF'
     }
@@ -636,6 +636,34 @@
         : '<span class="prog is-wait" aria-hidden="true"><span></span></span>';
     }
 
+    function masterySummary(clipName) {
+      try {
+        const raw = localStorage.getItem('mastery:' + clipName);
+        if (!raw) return null;
+        const m = JSON.parse(raw);
+        const vals = Object.values(m || {});
+        if (!vals.length) return null;
+        let mastered = 0, sumPct = 0;
+        for (const v of vals) {
+          let pct = 0;
+          if (v && typeof v === 'object') {
+            if (v.ok != null || v.miss != null) {
+              const tot = Math.max(1, Number(v.ok || 0) + Number(v.miss || 0));
+              pct = 100 * Number(v.ok || 0) / tot;
+            } else {
+              pct = Number(v.pct || 0);
+            }
+          } else {
+            pct = Number(v || 0);
+          }
+          sumPct += Math.max(0, Math.min(100, pct));
+          if (pct >= 88) mastered++;
+        }
+        const avg = Math.round(sumPct / vals.length);
+        return { practiced: vals.length, mastered, avg };
+      } catch (e) { return null; }
+    }
+
     function rowHtml(c) {
       const link = `player.html?clip=${encodeURIComponent(c.name)}`;
       const isActive = activeClip && activeClip === c.name;
@@ -649,6 +677,10 @@
         if (c.key) marks.push(`<span class="mk">${escHtml(prettyKey(c.key))}</span>`);
         if (c.seconds) marks.push(`<span class="mk">${mmss(Number(c.seconds))}</span>`);
         if (c.difficulty_stars) marks.push(levelDots(c.difficulty_stars));
+        const mast = masterySummary(c.name);
+        const mastHtml = mast
+          ? `<span class="song-mastery" title="Practised ${mast.practiced} ${mast.practiced === 1 ? 'bar' : 'bars'} · ${mast.avg}% avg mastery" aria-label="${mast.avg}% mastery across ${mast.practiced} practised bars"><span style="width:${Math.max(4, Math.min(100, mast.avg))}%"></span></span>`
+          : '';
         const src = sourceTag(c);
         const srcHtml = src ? `<span class="tag ${src[1]}">${src[0]}</span>` : '';
         const tag = clipTags[c.name] || '';
@@ -656,10 +688,14 @@
           ? `<button type="button" class="tagbtn" data-clip="${escHtml(c.name)}" data-tag="${escHtml(tag)}" title="Change the tag: learning, mastered, favourite, none">${tag === 'fav' ? icon('star') : ''}${escHtml(TAG_LABELS[tag] || TAG_LABELS[''])}</button>`
           : '';
         const foot = (srcHtml || tagBtn) ? `<div class="song-foot">${srcHtml}${tagBtn}</div>` : '';
-        return `<li class="${cls()}"><a class="clip"${curAttr} data-clip="${escHtml(c.name)}" href="${link}">${title}<span class="meta">${marks.join('')}</span></a>${foot}${c.kind === 'mine' ? removeBtn(c, 'Remove') : ''}</li>`;
+        return `<li class="${cls()}"><a class="clip"${curAttr} data-clip="${escHtml(c.name)}" href="${link}">${title}<span class="meta">${marks.join('')}</span>${mastHtml}</a>${foot}${c.kind === 'mine' ? removeBtn(c, 'Remove') : ''}</li>`;
       }
       if (c.state === 'failed') {
-        return `<li class="${cls('is-failed')}"><div class="clip failed">${title}<span class="meta"><span class="tag tag-bad">Didn’t work</span></span><span class="song-note">${escHtml(c.error ? asSentence(c.error) : 'The engine could not transcribe this one.')}</span></div>${removeBtn(c, 'Remove')}</li>`;
+        const isLink = c.name && c.name.startsWith('link:');
+        const retryHtml = (!isLink && c.kind === 'mine')
+          ? `<div class="song-foot"><button type="button" class="btn btn-sm retry-btn" data-clip="${escHtml(c.name)}">Retry</button></div>`
+          : '';
+        return `<li class="${cls('is-failed')}"><div class="clip failed">${title}<span class="meta"><span class="tag tag-bad">Didn’t work</span></span><span class="song-note">${escHtml(c.error ? asSentence(c.error) : 'The engine could not transcribe this one.')}</span></div>${retryHtml}${removeBtn(c, 'Remove')}</li>`;
       }
       if (c.state === 'fetching') {
         const pct = c.pct != null ? ' ' + Number(c.pct) + '%' : '';
@@ -753,6 +789,25 @@
         renderMine();
         const again = rootEl.querySelector ? [...rootEl.querySelectorAll('.tagbtn')].find(b => b.dataset.clip === nm) : null;
         if (again) again.focus();
+        return;
+      }
+      const retryBtn = e.target.closest('.retry-btn');
+      if (retryBtn) {
+        const nm = retryBtn.dataset.clip;
+        retryBtn.disabled = true;
+        if (opts.onError) opts.onError('');
+        try {
+          const r = await fetch(API + '/api/retry', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Music-Engine': '1' },
+            body: JSON.stringify({ clip: nm })
+          });
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          refresh();
+        } catch (err) {
+          retryBtn.disabled = false;
+          if (opts.onError) opts.onError('Could not retry that song. Is the engine running?');
+        }
         return;
       }
       const rem = e.target.closest('.remove');
