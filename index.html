@@ -655,12 +655,12 @@ function setComposerMode(isCloud) {
   const comp = $('drop'), link = $('link'), go = $('linkGo');
   if (comp) comp.classList.toggle('is-cloud', !!isCloud);
   if (link) {
-    link.disabled = !!isCloud;
+    link.disabled = false;
     link.placeholder = isCloud
-      ? 'Cloud GPU transcribes dropped or chosen files (links need a local Mac engine)'
+      ? 'Paste a link or drop a file to transcribe on Cloud GPU'
       : 'Paste a link to a song or a video';
   }
-  if (go) go.textContent = isCloud ? 'Choose file' : 'Transcribe';
+  if (go) go.textContent = 'Transcribe';
 }
 
 function enterCloudMode() {
@@ -1119,10 +1119,6 @@ window.addEventListener('drop', e => {
 
 $('linkForm').addEventListener('submit', async e => {
   e.preventDefault();
-  if (cloudMode) {
-    $('file').click();
-    return;
-  }
   const err = $('linkErr'), ok = $('linkOk'), go = $('linkGo');
   err.hidden = true; ok.hidden = true;
   let url = $('link').value.trim();
@@ -1135,6 +1131,32 @@ $('linkForm').addEventListener('submit', async e => {
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url)) url = 'https://' + url;
   const stems = $('modeSel') ? $('modeSel').value : 'smart';
   const cover_style = $('styleSel') ? $('styleSel').value : 'faithful';
+  if (cloudMode && CLOUD_API) {
+    go.disabled = true;
+    showJob(url.replace(/^https?:\/\//, '').slice(0, 64), 'Fetching and transcribing on Cloud GPU (usually 20–35s)', 35, 'capture');
+    try {
+      const r = await fetch(CLOUD_API + '/api/cloud/link', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, stems, cover_style })
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error ? StudioUI.asSentence(j.error) : 'That link did not work on Cloud GPU.');
+      j.id = (Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7));
+      j.created_at = Date.now();
+      await StudioUI.cloudStore.put(j);
+      $('link').value = '';
+      await syncCloudLibrary();
+      ok.innerHTML = `Ready! <a href="player.html?local=${encodeURIComponent(j.id)}">Open “${esc(j.title || 'Cloud song')}”</a>`;
+      ok.hidden = false;
+    } catch (x) {
+      err.textContent = x instanceof TypeError ? 'Cloud GPU did not answer. Try again in a moment.' : x.message;
+      err.hidden = false;
+      showIdle(idleClip);
+    }
+    go.disabled = false;
+    return;
+  }
   go.disabled = true;
   showJob(url.replace(/^https?:\/\//, '').slice(0, 64), 'Asking the engine to fetch it', 4, 'capture');
 
