@@ -487,7 +487,7 @@ try {
 <script>
 const LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname);
 const API = LOCAL ? '' : 'http://localhost:8791';
-const DEFAULT_CLOUD_API = '';
+const DEFAULT_CLOUD_API = 'https://jduterme77--falling-notes-gpu-web-app.us-east.modal.run';
 function normalizeCloudUrl(raw) {
   if (!raw || typeof raw !== 'string') return '';
   try {
@@ -649,6 +649,9 @@ async function syncCloudLibrary() {
   if (!cloudMode) return;
   const recs = await StudioUI.cloudStore.list();
   libCtrl.setCloudClips(recs.map(cloudRecToClip));
+  if (!recs.length && $('libSummary')) {
+    $('libSummary').textContent = 'Songs you transcribe on Cloud GPU are saved right in this browser (up to 5 free songs/day).';
+  }
 }
 
 function setComposerMode(isCloud) {
@@ -673,7 +676,8 @@ function enterCloudMode() {
   $('online').hidden = false;
   $('libLive').hidden = false;
   $('libOffline').hidden = true;
-  if ($('showcaseWrap')) $('showcaseWrap').hidden = true;
+  if ($('showcaseWrap')) $('showcaseWrap').hidden = false;
+  ensureShowcase();
   setComposerMode(true);
   syncCloudLibrary();
 }
