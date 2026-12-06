@@ -665,7 +665,7 @@
     }
 
     function rowHtml(c) {
-      const link = `player.html?clip=${encodeURIComponent(c.name)}`;
+      const link = c.href || `player.html?clip=${encodeURIComponent(c.name)}`;
       const isActive = activeClip && activeClip === c.name;
       const curAttr = isActive ? ' aria-current="page"' : '';      // the open song: said to screen readers, not only shown in colour
       const cls = s => `song${isActive ? ' is-active' : ''}${s ? ' ' + s : ''}`;
@@ -684,11 +684,11 @@
         const src = sourceTag(c);
         const srcHtml = src ? `<span class="tag ${src[1]}">${src[0]}</span>` : '';
         const tag = clipTags[c.name] || '';
-        const tagBtn = c.kind === 'mine'
+        const tagBtn = (c.kind === 'mine' || c.kind === 'cloud')
           ? `<button type="button" class="tagbtn" data-clip="${escHtml(c.name)}" data-tag="${escHtml(tag)}" title="Change the tag: learning, mastered, favourite, none">${tag === 'fav' ? icon('star') : ''}${escHtml(TAG_LABELS[tag] || TAG_LABELS[''])}</button>`
           : '';
         const foot = (srcHtml || tagBtn) ? `<div class="song-foot">${srcHtml}${tagBtn}</div>` : '';
-        return `<li class="${cls()}"><a class="clip"${curAttr} data-clip="${escHtml(c.name)}" href="${link}">${title}<span class="meta">${marks.join('')}</span>${mastHtml}</a>${foot}${c.kind === 'mine' ? removeBtn(c, 'Remove') : ''}</li>`;
+        return `<li class="${cls()}"><a class="${'clip'}"${curAttr} data-clip="${escHtml(c.name)}" href="${link}">${title}<span class="meta">${marks.join('')}</span>${mastHtml}</a>${foot}${(c.kind === 'mine' || c.kind === 'cloud') ? removeBtn(c, 'Remove') : ''}</li>`;
       }
       if (c.state === 'failed') {
         const isLink = c.name && c.name.startsWith('link:');
@@ -813,14 +813,21 @@
       const rem = e.target.closest('.remove');
       if (rem) {
         const nm = rem.dataset.name;
+        const match = latestMine.find(x => x.name === nm);
+        const isCloud = match && match.kind === 'cloud';
         const isLink = nm && nm.startsWith('link:');
         if (!isLink) {
-          const ok = await askConfirm('Remove this song?', `“${nm}” will be deleted from the library on this computer, along with its notes.`, e.detail === 0);
+          const where = isCloud ? 'this browser' : 'the library on this computer';
+          const ok = await askConfirm('Remove this song?', `“${(match && match.title) || nm}” will be deleted from ${where}, along with its notes.`, e.detail === 0);
           if (!ok) return;
         }
         rem.disabled = true;
         if (opts.onError) opts.onError('');      // a new try: the message about an earlier one goes
         try {
+          if (isCloud && opts.onRemoveCloud) {
+            await opts.onRemoveCloud(nm);
+            return;
+          }
           const r = await fetch(API + '/api/clips/' + encodeURIComponent(nm), {
             method: 'DELETE',
             headers: { 'X-Music-Engine': '1' }
@@ -880,12 +887,21 @@
 
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 
+    function setCloudClips(list) {
+      latestMine = Array.isArray(list) ? list : [];
+      latestDemo = [];
+      renderMine();
+      renderList(opts.demoEl, opts.demoHeadEl, [], 'demo');
+      if (opts.onClips) opts.onClips(latestMine, latestMine, []);
+    }
+
     return {
       refresh,
       askConfirm,
       setRailOpen,
       isRailOpen,
       setView,
+      setCloudClips,
       getClips: () => ({ mine: latestMine, demo: latestDemo })
     };
   }
@@ -1141,6 +1157,50 @@
     };
   }
 
+  // ── Browser IndexedDB store for stateless Cloud GPU transcriptions ─────────
+  const cloudStore = (() => {
+    const DB = 'FallingNotesCloudDB', STORE = 'songs';
+    function open() {
+      return new Promise((resolve, reject) => {
+        if (!window.indexedDB) { reject(new Error('IndexedDB unavailable')); return; }
+        const req = indexedDB.open(DB, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'id' });
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('IndexedDB failed'));
+      });
+    }
+    async function run(mode, fn) {
+      const db = await open();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, mode);
+        const out = fn(tx.objectStore(STORE));
+        tx.oncomplete = () => resolve(out && 'result' in out ? out.result : undefined);
+        tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed'));
+      });
+    }
+    return {
+      async list() {
+        try {
+          const items = await run('readonly', s => s.getAll());
+          return (items || []).sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+        } catch (e) { return []; }
+      },
+      async get(id) {
+        try { return await run('readonly', s => s.get(String(id))); } catch (e) { return null; }
+      },
+      async put(rec) {
+        await run('readwrite', s => s.put(rec));
+        return rec;
+      },
+      async remove(id) {
+        await run('readwrite', s => s.delete(String(id)));
+      }
+    };
+  })();
+
   window.StudioUI = {
     THEMES,
     THEME_ORDER,
@@ -1163,6 +1223,7 @@
     dropFocus,
     focusMenu,
     createLibraryController,
+    cloudStore,
     Stage
   };
 })();

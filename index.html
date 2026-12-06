@@ -76,6 +76,10 @@ try {
           </button>
         </div>
         <p data-hosted hidden>Already running? Some browsers, Safari among them, won’t let a page from the internet reach it. Open the page from the engine instead, at <a href="http://localhost:8791/">localhost:8791</a>.</p>
+        <details class="offline-alt">
+          <summary>Running on another Mac?</summary>
+          <p>Download Falling Notes and run <code>bash mac/install_standalone.sh</code> in Terminal to install the local engine in one command. Or try one of the browser songs below with no install at all.</p>
+        </details>
       </div>
 
       <div id="online" class="is-pending">
@@ -94,12 +98,21 @@ try {
 
         <div class="modes">
           <input type="hidden" id="modeSel" value="smart">
+          <input type="hidden" id="styleSel" value="faithful">
           <div class="modes-row">
             <span class="modes-label" id="modesLabel">What is it?</span>
             <div class="choices" id="modeSeg" role="group" aria-labelledby="modesLabel">
               <button type="button" data-mode="smart" aria-pressed="true">Auto</button>
               <button type="button" data-mode="off" aria-pressed="false">Solo piano</button>
               <button type="button" data-mode="arrange" aria-pressed="false">Piano cover</button>
+            </div>
+          </div>
+          <div class="modes-row modes-row-sub" id="styleRow">
+            <span class="modes-label" id="styleLabel">Cover style</span>
+            <div class="choices choices-sm" id="styleSeg" role="group" aria-labelledby="styleLabel">
+              <button type="button" data-style="easy" aria-pressed="false">Easy</button>
+              <button type="button" data-style="faithful" aria-pressed="true">Faithful</button>
+              <button type="button" data-style="virtuoso" aria-pressed="false">Virtuoso</button>
             </div>
           </div>
           <p class="mode-hint" id="modeHint">Solo piano is written down note for note. A full song becomes a piano cover for two hands.</p>
@@ -206,6 +219,13 @@ try {
       <div class="lib-empty" id="libOffline" hidden>
         <h3>Your songs are on the engine</h3>
         <p data-hosted="They will show up here as soon as this page can reach it.">They will show up here as soon as it is running again.</p>
+      </div>
+      <div id="showcaseWrap" hidden>
+        <div class="lib-sub" id="showcaseHead">
+          <h3>Try a song right now</h3>
+          <p>Public-domain pieces and an original cover demo — ready in your browser with no install.</p>
+        </div>
+        <ul class="songs is-grid" id="showcaseList"></ul>
       </div>
     </div>
   </section>
@@ -467,6 +487,35 @@ try {
 <script>
 const LOCAL = ['localhost', '127.0.0.1'].includes(location.hostname);
 const API = LOCAL ? '' : 'http://localhost:8791';
+const DEFAULT_CLOUD_API = '';
+function normalizeCloudUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(u.hostname)) {
+      return u.origin + u.pathname.replace(/\/+$/, '');
+    }
+  } catch (e) {}
+  return '';
+}
+function resolveCloudApi() {
+  try {
+    const sp = new URLSearchParams(location.search).get('cloud');
+    if (sp !== null) {
+      const cleaned = sp.trim().toLowerCase();
+      if (cleaned === 'off' || cleaned === 'none' || cleaned === '0') {
+        localStorage.removeItem('cloudApi');
+        return '';
+      }
+      const valid = normalizeCloudUrl(sp);
+      if (valid) { localStorage.setItem('cloudApi', valid); return valid; }
+    }
+    const saved = localStorage.getItem('cloudApi');
+    if (saved) { const v = normalizeCloudUrl(saved); if (v) return v; }
+  } catch (e) {}
+  return normalizeCloudUrl(DEFAULT_CLOUD_API);
+}
+const CLOUD_API = resolveCloudApi();
 const $ = id => document.getElementById(id);
 const esc = Waterfall.escHtml;
 const mmss = Waterfall.mmss;
@@ -486,6 +535,10 @@ if (!LOCAL) document.querySelectorAll('[data-hosted]').forEach(el => { if (el.da
 if (!navigator.requestMIDIAccess) document.querySelectorAll('[data-no-midi]').forEach(el => { el.textContent = el.dataset.noMidi; });
 
 let online = null;
+let cloudMode = false;
+let cloudProbing = false;
+let showcaseLoading = false;
+let showcaseLoaded = false;
 let activeUploadCount = 0;
 let previewName = null;      // the song whose notes the stage was last asked to show
 let falling = null;          // the song whose notes it is drawing; null while it plays its own phrase
@@ -538,8 +591,113 @@ if (window.IntersectionObserver) {
   for (const [id] of SPY) { const el = $(id); if (el) spy.observe(el); }
 }
 
+// ── Public-domain offline showcases & Stateless Cloud GPU mode ─────────────
+function renderShowcaseItems(list) {
+  const el = $('showcaseList');
+  if (!el) return;
+  if (!Array.isArray(list) || !list.length) { el.innerHTML = ''; return; }
+  el.innerHTML = list.map(it => {
+    const marks = [];
+    if (it.bpm) marks.push(`<span class="mk"><b>${Math.round(Number(it.bpm))}</b> bpm</span>`);
+    if (it.key) marks.push(`<span class="mk">${esc(StudioUI.prettyKey(it.key))}</span>`);
+    if (it.duration_seconds) marks.push(`<span class="mk">${mmss(Number(it.duration_seconds))}</span>`);
+    const tag = it.arranged
+      ? '<span class="tag tag-accent">Piano cover demo</span>'
+      : '<span class="tag">Public domain</span>';
+    const sub = it.subtitle ? `<span class="song-note">${esc(it.subtitle)}</span>` : '';
+    const href = `player.html?showcase=${encodeURIComponent(it.slug)}`;
+    return `<li class="song"><a class="clip" href="${href}"><span class="title">${esc(it.title)}</span><span class="meta">${marks.join('')}</span>${sub}</a><div class="song-foot">${tag}</div></li>`;
+  }).join('');
+}
+
+async function ensureShowcase() {
+  if (showcaseLoaded || showcaseLoading) return;
+  showcaseLoading = true;
+  try {
+    const r = await fetch('showcase/index.json', { cache: 'no-store' });
+    if (r.ok) {
+      renderShowcaseItems(await r.json());
+      showcaseLoaded = true;
+    }
+  } catch (e) {}
+  showcaseLoading = false;
+}
+
+function cloudRecToClip(rec) {
+  const rh = rec.rhythm || {};
+  const df = rec.difficulty || {};
+  return {
+    name: 'cloud:' + rec.id,
+    id: rec.id,
+    title: rec.title || 'Cloud song',
+    kind: 'cloud',
+    state: 'done',
+    bpm: rh.bpm || rec.bpm,
+    key: rh.key || rec.key,
+    seconds: Math.round(Number(rec.duration_seconds || 0)),
+    difficulty_stars: df.stars,
+    difficulty_score: df.score,
+    arranged: !!rec.arranged,
+    cover_style: rec.cover_style || null,
+    hands_from: rec.hands_from || (rec.arranged ? 'arranged' : 'sound'),
+    notes: 'cloud:' + rec.id,
+    href: `player.html?local=${encodeURIComponent(rec.id)}`
+  };
+}
+
+async function syncCloudLibrary() {
+  if (!cloudMode) return;
+  const recs = await StudioUI.cloudStore.list();
+  libCtrl.setCloudClips(recs.map(cloudRecToClip));
+}
+
+function setComposerMode(isCloud) {
+  const comp = $('drop'), link = $('link'), go = $('linkGo');
+  if (comp) comp.classList.toggle('is-cloud', !!isCloud);
+  if (link) {
+    link.disabled = !!isCloud;
+    link.placeholder = isCloud
+      ? 'Cloud GPU transcribes dropped or chosen files (links need a local Mac engine)'
+      : 'Paste a link to a song or a video';
+  }
+  if (go) go.textContent = isCloud ? 'Choose file' : 'Transcribe';
+}
+
+function enterCloudMode() {
+  cloudMode = true;
+  online = false;
+  $('engine').dataset.state = 'on';
+  $('engineText').textContent = 'Cloud GPU ready';
+  $('online').classList.remove('is-pending');
+  $('offline').hidden = true;
+  $('online').hidden = false;
+  $('libLive').hidden = false;
+  $('libOffline').hidden = true;
+  if ($('showcaseWrap')) $('showcaseWrap').hidden = true;
+  setComposerMode(true);
+  syncCloudLibrary();
+}
+
+async function probeCloud() {
+  if (!CLOUD_API || cloudProbing || cloudMode) return;
+  cloudProbing = true;
+  try {
+    const r = await fetch(CLOUD_API + '/health', { cache: 'no-store' });
+    const j = r.ok ? await r.json().catch(() => null) : null;
+    if (j && j.ok && online === false) enterCloudMode();
+  } catch (e) {}
+  cloudProbing = false;
+}
+
 // ── Engine state ───────────────────────────────────────────────────────────
 function setOnline(ok, msg) {
+  if (ok) {
+    cloudMode = false;
+    setComposerMode(false);
+    if ($('showcaseWrap')) $('showcaseWrap').hidden = true;
+  } else if (cloudMode) {
+    return;   // stay cleanly in Cloud GPU mode while background polling checks localhost
+  }
   if (ok === online && !msg) return;
   online = ok;
   $('engine').dataset.state = ok ? 'on' : 'off';
@@ -549,6 +707,7 @@ function setOnline(ok, msg) {
   $('online').hidden = !ok;
   $('libLive').hidden = !ok;
   $('libOffline').hidden = ok;
+  if ($('showcaseWrap')) $('showcaseWrap').hidden = ok;
   if (!ok) {
     $('libBar').hidden = true;
     $('libErr').hidden = true;             // the note about the engine not running says it all now
@@ -558,6 +717,8 @@ function setOnline(ok, msg) {
     falling = null;
     stage.setDemo();
     showIdle(null);
+    ensureShowcase();
+    probeCloud();
   }
 }
 
@@ -620,7 +781,7 @@ function showIdle(clip) {
     put($('txTitle'), clip.title || clip.name);
     put($('txDetail'), clip.name === previewName && !falling ? 'Its notes can’t be shown here, so a short phrase plays instead.'
       : clip.kind === 'demo' ? 'A test recording, as it falls in the player.' : 'Your latest song, as it falls in the player.');
-    $('txOpen').href = `player.html?clip=${encodeURIComponent(clip.name)}`;
+    $('txOpen').href = clip.href || `player.html?clip=${encodeURIComponent(clip.name)}`;
     $('txOpen').hidden = false;
   } else {
     put($('txTitle'), PHRASE_TITLE);
@@ -645,10 +806,15 @@ async function loadPreview(clip) {
   previewName = clip.name;
   fetchingNotes = true;
   try {
-    const r = await fetch(API + clip.notes, { cache: 'no-store' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const est = await r.json();
-    if (previewName === clip.name) { stage.setNotes(est.notes || []); falling = stage.isDemo() ? null : clip; }
+    if (clip.kind === 'cloud' && clip.id) {
+      const rec = await StudioUI.cloudStore.get(clip.id);
+      if (previewName === clip.name && rec) { stage.setNotes(rec.notes || []); falling = stage.isDemo() ? null : clip; }
+    } else {
+      const r = await fetch(API + clip.notes, { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const est = await r.json();
+      if (previewName === clip.name) { stage.setNotes(est.notes || []); falling = stage.isDemo() ? null : clip; }
+    }
   } catch (e) {
     // notes that cannot be read: the phrase stands in, once (asking again at every poll restarted it every time)
     if (previewName === clip.name) { if (!stage.isDemo()) stage.setDemo(); falling = null; }
@@ -737,6 +903,11 @@ const libCtrl = StudioUI.createLibraryController({
     okEl: $('confirmOk')
   },
   onStatus: setOnline,
+  onRemoveCloud: async nm => {
+    await StudioUI.cloudStore.remove(nm.replace(/^cloud:/, ''));
+    previewName = null;
+    await syncCloudLibrary();
+  },
   onError: msg => {            // next to the list, and brought into view: the Remove that failed may be far down it
     $('libErr').textContent = msg;
     $('libErr').hidden = !msg;
@@ -749,6 +920,29 @@ const libCtrl = StudioUI.createLibraryController({
 });
 
 // ── Starting a transcription ───────────────────────────────────────────────
+const STYLE_HINTS = {
+  easy: 'Easy: lighter left-hand accompaniment and simpler right-hand chords.',
+  faithful: 'Faithful: natural two-hand piano cover preserving the melody, bassline and groove.',
+  virtuoso: 'Virtuoso: denser concert-style voicings, octaves and rhythmic drive.'
+};
+function syncStyleRow() {
+  const m = $('modeSel') ? $('modeSel').value : 'smart';
+  if ($('styleRow')) $('styleRow').hidden = (m === 'off');
+  const st = $('styleSel') ? $('styleSel').value : 'faithful';
+  const baseHint = MODE_HINTS[m] || '';
+  $('modeHint').textContent = (m === 'arrange' && STYLE_HINTS[st]) ? STYLE_HINTS[st] : baseHint;
+}
+try {
+  const savedStyle = localStorage.getItem('coverStyle');
+  if (savedStyle && ['easy', 'faithful', 'virtuoso'].includes(savedStyle) && $('styleSel')) {
+    $('styleSel').value = savedStyle;
+    for (const btn of $('styleSeg').querySelectorAll('button[data-style]')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.style === savedStyle));
+    }
+  }
+} catch (e) {}
+syncStyleRow();
+
 $('modeSeg').addEventListener('click', e => {
   const b = e.target.closest('button[data-mode]');
   if (!b) return;
@@ -757,7 +951,19 @@ $('modeSeg').addEventListener('click', e => {
   for (const btn of $('modeSeg').querySelectorAll('button')) {
     btn.setAttribute('aria-pressed', String(btn === b));
   }
-  $('modeHint').textContent = MODE_HINTS[m] || '';
+  syncStyleRow();
+});
+
+$('styleSeg').addEventListener('click', e => {
+  const b = e.target.closest('button[data-style]');
+  if (!b) return;
+  const st = b.dataset.style;
+  $('styleSel').value = st;
+  for (const btn of $('styleSeg').querySelectorAll('button')) {
+    btn.setAttribute('aria-pressed', String(btn === b));
+  }
+  try { localStorage.setItem('coverStyle', st); } catch (err) {}
+  syncStyleRow();
 });
 
 // The engine takes two uploads at a time and turns a third away, so files chosen or dropped together wait their turn here.
@@ -795,7 +1001,55 @@ function upload(file) {
 
   const x = new XMLHttpRequest();
   const mode = $('modeSel') ? $('modeSel').value : 'smart';
-  const stems = mode !== 'off' ? '&stems=' + encodeURIComponent(mode) : '';
+  const coverStyle = $('styleSel') ? $('styleSel').value : 'faithful';
+  if (cloudMode && CLOUD_API) {
+    x.open('POST', CLOUD_API + '/api/cloud/transcribe');
+    x.upload.onprogress = e => {
+      if (e.lengthComputable) {
+        const ratio = e.loaded / e.total;
+        const pct = Math.round(100 * ratio);
+        li.querySelector('.prog > span').style.width = pct + '%';
+        li.querySelector('.pct').textContent = pct + '%';
+        if (shownUpload === file) {
+          showJob(file.name, ratio < 0.99 ? 'Sending to Cloud GPU' : 'Transcribing on Cloud GPU (usually 15–25s)', Math.max(4, Math.round(ratio * 45)), ratio < 0.99 ? 'capture' : 'notes');
+        }
+      }
+    };
+    x.upload.onload = () => {
+      if (shownUpload === file) showJob(file.name, 'Transcribing on Cloud GPU (usually 15–25s)', 62, 'arrange');
+    };
+    x.onload = async () => {
+      finished();
+      if (x.status === 200) {
+        try {
+          const rec = JSON.parse(x.responseText);
+          rec.id = (Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7));
+          rec.created_at = Date.now();
+          await StudioUI.cloudStore.put(rec);
+          li.remove();
+          await syncCloudLibrary();
+        } catch (err) {
+          showErr('Cloud transcription finished, but this browser could not save it.');
+        }
+      } else {
+        let m = 'Cloud GPU could not transcribe this file.';
+        try { m = JSON.parse(x.responseText).error || m; } catch (e) {}
+        showErr(StudioUI.asSentence(m));
+      }
+    };
+    x.onerror = () => { finished(); showErr('Cloud GPU did not answer. Try again or run Falling Notes locally on Mac.'); };
+    sendQueue.push(() => {
+      toStage(4);
+      const fd = new FormData();
+      fd.append('file', file, file.name);
+      fd.append('stems', mode);
+      fd.append('cover_style', coverStyle);
+      x.send(fd);
+    });
+    sendNext();
+    return;
+  }
+  const stems = mode !== 'off' ? '&stems=' + encodeURIComponent(mode) + '&cover_style=' + encodeURIComponent(coverStyle) : '';
   x.open('POST', API + '/api/upload?name=' + encodeURIComponent(file.name) + stems);
   x.setRequestHeader('X-Music-Engine', '1');
   x.upload.onprogress = e => {
@@ -851,7 +1105,7 @@ const overPage = e => {
   dragAt = e.target;
   clearTimeout(veilTimer);
   veilTimer = setTimeout(hideVeil, 1000);
-  if (online) { $('dropVeil').hidden = false; drop.classList.add('is-over'); }
+  if (online || cloudMode) { $('dropVeil').hidden = false; drop.classList.add('is-over'); }
 };
 window.addEventListener('dragenter', overPage);
 window.addEventListener('dragover', overPage);
@@ -860,11 +1114,15 @@ window.addEventListener('drop', e => {
   if (!hasFiles(e)) return;
   e.preventDefault();
   hideVeil();
-  if (online && e.dataTransfer.files.length) uploadAll(e.dataTransfer.files);
+  if ((online || cloudMode) && e.dataTransfer.files.length) uploadAll(e.dataTransfer.files);
 });
 
 $('linkForm').addEventListener('submit', async e => {
   e.preventDefault();
+  if (cloudMode) {
+    $('file').click();
+    return;
+  }
   const err = $('linkErr'), ok = $('linkOk'), go = $('linkGo');
   err.hidden = true; ok.hidden = true;
   let url = $('link').value.trim();
@@ -876,6 +1134,7 @@ $('linkForm').addEventListener('submit', async e => {
   }
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url)) url = 'https://' + url;
   const stems = $('modeSel') ? $('modeSel').value : 'smart';
+  const cover_style = $('styleSel') ? $('styleSel').value : 'faithful';
   go.disabled = true;
   showJob(url.replace(/^https?:\/\//, '').slice(0, 64), 'Asking the engine to fetch it', 4, 'capture');
 
@@ -883,7 +1142,7 @@ $('linkForm').addEventListener('submit', async e => {
     const r = await fetch(API + '/api/link', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Music-Engine': '1' },
-      body: JSON.stringify({ url, stems })
+      body: JSON.stringify({ url, stems, cover_style })
     });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(r.status === 404 ? 'This engine is too old for links. Restart it to update.' : (j.error ? StudioUI.asSentence(j.error) : 'That link did not work.'));

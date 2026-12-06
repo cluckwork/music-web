@@ -2836,9 +2836,13 @@ async function load(mediaUrl, notesUrl, truthUrl, isVideo) {
   waitChord = null; waitHits = 0; waitTotal = 0; waitClearedUntil = -1; waitTriggered.clear(); updateWaitUi();
   let est = null;
   try {
-    const r = await fetch(notesUrl);
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    est = await r.json();
+    if (notesUrl && typeof notesUrl === 'object') {
+      est = notesUrl;
+    } else {
+      const r = await fetch(notesUrl);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      est = await r.json();
+    }
     let truthRef = null;
     if (truthUrl) { const rr = await fetch(truthUrl); if (rr.ok) truthRef = await rr.json(); }
     arrangeLevel = 'original';
@@ -3891,6 +3895,47 @@ async function main() {
   if (FREEPLAY) {
     $('title').textContent = 'Free play'; document.title = 'Free play · Falling Notes';
     $('modeTabs').hidden = true; $('exportMenuBtn').hidden = true; $('freeplayTools').hidden = false; PianoSynth.loadSamples();
+    return;
+  }
+  const showcaseSlug = q.get('showcase');
+  if (showcaseSlug) {
+    try {
+      const sr = await fetch('showcase/index.json', { cache: 'no-store' });
+      if (!sr.ok) throw new Error('HTTP ' + sr.status);
+      const list = await sr.json();
+      const item = Array.isArray(list) ? list.find(x => x.slug === showcaseSlug) : null;
+      if (!item) {
+        $('title').textContent = 'Demo not found';
+        stageNote('This demo song was not found', 'Choose one of the available browser demos from the home page.');
+        return;
+      }
+      $('title').textContent = item.title; document.title = item.title + ' · Falling Notes';
+      $('fix').hidden = true;
+      $('exportMenuBtn').hidden = true;
+      clipName = 'showcase:' + item.slug; canFix = false;
+      await load(null, item.notes, null, false);
+    } catch (e) {
+      stageNote('This demo could not be opened', 'Something went wrong while loading it: ' + (e && e.message ? e.message : e) + '.', 'Try again', location.href);
+    }
+    return;
+  }
+  const localId = q.get('local');
+  if (localId) {
+    try {
+      const rec = await StudioUI.cloudStore.get(localId);
+      if (!rec || !Array.isArray(rec.notes)) {
+        $('title').textContent = 'Song not found';
+        stageNote('This song isn’t in this browser', 'Cloud-transcribed songs are saved only in the browser that created them.');
+        return;
+      }
+      $('title').textContent = rec.title || 'Cloud song'; document.title = (rec.title || 'Cloud song') + ' · Falling Notes';
+      $('fix').hidden = true;
+      $('exportMenuBtn').hidden = true;
+      clipName = 'cloud:' + localId; canFix = false;
+      await load(null, rec, null, false);
+    } catch (e) {
+      stageNote('This song could not be opened', 'Something went wrong while loading it: ' + (e && e.message ? e.message : e) + '.', 'Try again', location.href);
+    }
     return;
   }
   let r, clips;
