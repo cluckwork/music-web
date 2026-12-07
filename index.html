@@ -537,6 +537,8 @@ if (!navigator.requestMIDIAccess) document.querySelectorAll('[data-no-midi]').fo
 let online = null;
 let cloudMode = false;
 let cloudProbing = false;
+let cloudTried = false;
+let cloudRetryTimer = 0;
 let showcaseLoading = false;
 let showcaseLoaded = false;
 let activeUploadCount = 0;
@@ -667,6 +669,7 @@ function setComposerMode(isCloud) {
 }
 
 function enterCloudMode() {
+  clearTimeout(cloudRetryTimer);
   cloudMode = true;
   online = false;
   $('engine').dataset.state = 'on';
@@ -683,19 +686,39 @@ function enterCloudMode() {
 }
 
 async function probeCloud() {
-  if (!CLOUD_API || cloudProbing || cloudMode) return;
+  if (!CLOUD_API || cloudProbing || cloudMode || online === true) return;
   cloudProbing = true;
+  if (!online && !cloudMode && !LOCAL) $('engineText').textContent = 'Connecting to Cloud GPU…';
+  const ctrl = window.AbortController ? new AbortController() : null;
+  const to = ctrl ? setTimeout(() => ctrl.abort(), 25000) : 0;
   try {
-    const r = await fetch(CLOUD_API + '/health', { cache: 'no-store' });
+    const r = await fetch(CLOUD_API + '/health', { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
     const j = r.ok ? await r.json().catch(() => null) : null;
-    if (j && j.ok && online === false) enterCloudMode();
-  } catch (e) {}
+    cloudTried = true;
+    if (j && j.ok && online !== true) {
+      enterCloudMode();
+      cloudProbing = false;
+      return;
+    }
+  } catch (e) {
+    cloudTried = true;
+  } finally {
+    if (to) clearTimeout(to);
+  }
   cloudProbing = false;
+  if (online === false && !cloudMode) {
+    $('engineText').textContent = LOCAL ? 'Engine not running' : 'Engine not found';
+    $('offline').hidden = false;
+    $('libOffline').hidden = false;
+    clearTimeout(cloudRetryTimer);
+    cloudRetryTimer = setTimeout(() => { if (!online && !cloudMode) probeCloud(); }, 5000);
+  }
 }
 
 // ── Engine state ───────────────────────────────────────────────────────────
 function setOnline(ok, msg) {
   if (ok) {
+    clearTimeout(cloudRetryTimer);
     cloudMode = false;
     setComposerMode(false);
     if ($('showcaseWrap')) $('showcaseWrap').hidden = true;
@@ -704,13 +727,14 @@ function setOnline(ok, msg) {
   }
   if (ok === online && !msg) return;
   online = ok;
+  const waitCloud = !ok && !LOCAL && !!CLOUD_API && !cloudTried;
   $('engine').dataset.state = ok ? 'on' : 'off';
-  $('engineText').textContent = msg || (ok ? 'Engine running' : (LOCAL ? 'Engine not running' : 'Engine not found'));
+  $('engineText').textContent = msg || (ok ? 'Engine running' : (waitCloud ? 'Connecting to Cloud GPU…' : (LOCAL ? 'Engine not running' : 'Engine not found')));
   $('online').classList.remove('is-pending');
-  $('offline').hidden = ok;
+  $('offline').hidden = ok || waitCloud;
   $('online').hidden = !ok;
   $('libLive').hidden = !ok;
-  $('libOffline').hidden = ok;
+  $('libOffline').hidden = ok || waitCloud;
   if ($('showcaseWrap')) $('showcaseWrap').hidden = ok;
   if (!ok) {
     $('libBar').hidden = true;
@@ -1189,6 +1213,7 @@ $('linkForm').addEventListener('submit', async e => {
 });
 
 libCtrl.refresh();
+if (!LOCAL && CLOUD_API) probeCloud();
 </script>
 </body>
 </html>

@@ -857,6 +857,8 @@
       const ctrl = new AbortController();
       inflight = ctrl;
       let busy = false;
+      let timedOut = false;
+      const to = API ? setTimeout(() => { timedOut = true; ctrl.abort(); }, 1500) : 0;
       try {
         const r = await fetch(API + '/api/clips', { cache: 'no-store', signal: ctrl.signal });
         if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -871,7 +873,7 @@
         if (opts.onClips) opts.onClips(list, latestMine, latestDemo);
         busy = latestMine.some(c => ['waiting', 'working', 'fetching'].includes(c.state));
       } catch (e) {
-        if (e.name === 'AbortError' || seq !== reqSeq) return;
+        if ((e.name === 'AbortError' && !timedOut) || seq !== reqSeq) return;
         if (/^HTTP \d+/.test(e.message)) {
           online = true;
           if (opts.onStatus) opts.onStatus(true, `Engine error (${e.message})`);
@@ -879,6 +881,8 @@
           online = false;
           if (opts.onStatus) opts.onStatus(false, null);
         }
+      } finally {
+        if (to) clearTimeout(to);
       }
       if (seq !== reqSeq) return;
       const delay = document.hidden ? 10000 : (busy ? 1000 : (online ? 4000 : 2500));
