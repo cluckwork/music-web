@@ -941,6 +941,10 @@ const libCtrl = StudioUI.createLibraryController({
     $('libErr').hidden = !msg;
     if (msg) $('libErr').scrollIntoView({ block: 'nearest' });
   },
+  onRetry: nm => {
+    seenJobs.add(nm);
+    $('linkErr').hidden = true;
+  },
   onClips: (all, mine, demo) => {
     syncStage(mine, demo);
     syncSummary(mine);

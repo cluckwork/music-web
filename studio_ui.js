@@ -691,15 +691,15 @@
         return `<li class="${cls()}"><a class="${'clip'}"${curAttr} data-clip="${escHtml(c.name)}" href="${link}">${title}<span class="meta">${marks.join('')}</span>${mastHtml}</a>${foot}${(c.kind === 'mine' || c.kind === 'cloud') ? removeBtn(c, 'Remove') : ''}</li>`;
       }
       if (c.state === 'failed') {
-        const isLink = c.name && c.name.startsWith('link:');
-        const retryHtml = (!isLink && c.kind === 'mine')
+        const retryHtml = (c.kind === 'mine')
           ? `<div class="song-foot"><button type="button" class="btn btn-sm retry-btn" data-clip="${escHtml(c.name)}">Retry</button></div>`
           : '';
         return `<li class="${cls('is-failed')}"><div class="clip failed">${title}<span class="meta"><span class="tag tag-bad">Didn’t work</span></span><span class="song-note">${escHtml(c.error ? asSentence(c.error) : 'The engine could not transcribe this one.')}</span></div>${retryHtml}${removeBtn(c, 'Remove')}</li>`;
       }
       if (c.state === 'fetching') {
         const pct = c.pct != null ? ' ' + Number(c.pct) + '%' : '';
-        return `<li class="${cls('is-busy')}"><div class="clip busy">${title}<span class="meta"><span class="tag tag-accent">Downloading${pct}</span></span>${bar(c.pct, c.title)}</div>${removeBtn(c, 'Cancel')}</li>`;
+        const detailHtml = c.detail ? `<span class="song-note">${escHtml(c.detail)}</span>` : '';
+        return `<li class="${cls('is-busy')}"><div class="clip busy">${title}<span class="meta"><span class="tag tag-accent">Downloading${pct}</span></span>${detailHtml}${bar(c.pct, c.title)}</div>${removeBtn(c, 'Cancel')}</li>`;
       }
       if (c.state === 'working') {
         const label = progressLine(c) || 'Transcribing';
@@ -802,11 +802,18 @@
             headers: { 'Content-Type': 'application/json', 'X-Music-Engine': '1' },
             body: JSON.stringify({ clip: nm })
           });
-          if (!r.ok) throw new Error('HTTP ' + r.status);
+          if (!r.ok) {
+            let msg = '';
+            try { msg = (await r.json()).error || ''; } catch (e2) {}
+            const err = new Error(msg || ('HTTP ' + r.status));
+            err.serverMsg = msg;
+            throw err;
+          }
+          if (opts.onRetry) opts.onRetry(nm);
           refresh();
         } catch (err) {
           retryBtn.disabled = false;
-          if (opts.onError) opts.onError('Could not retry that song. Is the engine running?');
+          if (opts.onError) opts.onError(err && err.serverMsg ? asSentence(err.serverMsg) : 'Could not retry that song. Is the engine running?');
         }
         return;
       }
